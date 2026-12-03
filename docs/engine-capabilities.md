@@ -192,7 +192,9 @@ A failed second rename rolls back the map rename and reports recovery paths.
 
 MBR validation checks the signature, status, sizes, disk bounds and overlap.
 GPT checks both header CRC32s, table CRC32s, metadata placement, partition ranges
-and available primary/backup consistency. Input-derived parser slices use checked
+and available primary/backup consistency. If the protective MBR is lost and no
+valid legacy MBR partitions are present, topology and recovery use the entries
+from a validated GPT copy. Input-derived parser slices use checked
 access, and geometry arithmetic guards zero divisors and overflow.
 
 Release builds use `panic = "unwind"`. Request dispatch and worker boundaries

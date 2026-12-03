@@ -43,6 +43,24 @@ trong trang mẫu; trường recommendation cũ có thể chỉ dựa interface/
 không kiểm No Media. Không dùng `TARGET_EXTERNAL_DRIVE` làm bằng chứng đọc được.
 Không gán máy đang chạy luôn là PhysicalDrive0 hoặc USB luôn là PhysicalDrive1.
 
+## Đọc đối chứng qua UAC
+
+Khi MCP báo Access denied trên USB đã xác minh, lấy serial thực từ `Get-Disk`
+và chạy lệnh sau, thay ký tự ổ và serial theo inventory hiện tại.
+
+```powershell
+python scripts/resc_cli.py probe-usb --drive D --serial SERIAL --offset 0 --length 4096
+```
+
+Có thể chạy từ thư mục skill `recovery-triage` đã cài vì installer chép cả
+runtime vào `scripts/`. Chọn `--offset` theo byte tính từ đầu volume và
+`--length` theo sector, tối đa 4 MiB. Helper xác minh lại USB bằng serial,
+tính vị trí vật lý từ offset phân vùng, rồi đọc hai lần qua mỗi đường
+`PhysicalDrive` và volume. Báo hash, số byte khác 00/FF và lỗi từng đường.
+Nếu thiếu quyền, skill gọi helper để Windows hiện UAC. Người dùng duyệt
+UAC để tiến trình đọc ngắn chạy với quyền admin. Hủy UAC thì ghi nhận lỗi
+quyền và dừng nhánh đó. Giữ Codex và MCP chính chạy với quyền thường.
+
 ## Giữ nguyên dữ liệu
 
 Không dùng CHKDSK /f, diskpart clean, initialize, format, MPTool, firmware flash

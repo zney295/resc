@@ -62,6 +62,9 @@ if (@($hashes | Select-Object -Unique).Count -ne 4) { throw 'Repeated payloads' 
         self.assertNotEqual(original, usb_lab.confirmation(dict(device, number=3), "format", "exfat"))
         self.assertNotEqual(original, usb_lab.confirmation(device, "write-canary", "exfat"))
         self.assertNotEqual(original, usb_lab.confirmation(device, "format", "fat32"))
+        fixed = usb_lab.confirmation(device, "format", "exfat", 14996)
+        self.assertNotEqual(original, fixed)
+        self.assertNotEqual(fixed, usb_lab.confirmation(device, "format", "exfat", 14995))
 
     @unittest.skipUnless(os.name == "nt", "Windows guard harness")
     def test_storage_guards(self):

@@ -54,6 +54,13 @@ function Get-CheckedTarget {
 }
 
 $identity = Get-CheckedTarget $request.drive
+$diskpartSize = $request.diskpart_size_mib
+if ($null -ne $diskpartSize -and (
+    $request.operation -ne 'format' -or
+    $diskpartSize -isnot [int] -or
+    $diskpartSize -lt 1 -or
+    ($diskpartSize + 1L) * 1MB -gt $identity.size
+)) { throw 'DiskPart partition must fit after the 1 MiB offset' }
 if ($request.operation -eq 'format') {
     if ($identity.size -gt 2TB) { throw 'MBR formatting is limited to disks up to 2 TiB' }
     if ($request.filesystem -eq 'fat32' -and $identity.size -gt 32GB) {
@@ -90,6 +97,7 @@ $runId = [Guid]::NewGuid().ToString('N')
 [void][IO.Directory]::CreateDirectory($auditRoot)
 $auditFile = Join-Path $auditRoot ($runId + '.json')
 $report = [ordered]@{ status = 'STARTED'; operation = $request.operation; device = $identity; files = @() }
+if ($null -ne $diskpartSize) { $report.diskpart_size_mib = $diskpartSize }
 $auditStream = [IO.FileStream]::new($auditFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
 try {
     $auditBytes = [Text.Encoding]::UTF8.GetBytes(($report | ConvertTo-Json -Depth 8))
@@ -103,25 +111,53 @@ try {
         throw 'Device changed before execution'
     }
     if ($request.operation -eq 'format') {
-        $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
-        $disk | Clear-Disk -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
-        $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
-        if ($disk.PartitionStyle -eq 'RAW') {
-            $disk | Initialize-Disk -PartitionStyle MBR -ErrorAction Stop | Out-Null
-        } elseif ($disk.PartitionStyle -ne 'MBR') {
-            throw 'Disk was not cleared to RAW/MBR'
+        if ($null -ne $diskpartSize) {
+            $report.stage = 'diskpart_format'
+            $plan = New-TemporaryFile
+            try {
+                @(
+                    "select disk $($identity.number)"
+                    'clean'
+                    'convert mbr'
+                    "create partition primary offset=1024 size=$diskpartSize"
+                    "format fs=$($request.filesystem) label=RESC_USB quick"
+                    "assign letter=$($request.drive)"
+                ) | Set-Content -LiteralPath $plan.FullName -Encoding ascii
+                $report.diskpart_output = & "$env:SystemRoot\System32\diskpart.exe" /s $plan.FullName | Out-String
+                if ($LASTEXITCODE -ne 0) { throw "DiskPart failed with exit code $LASTEXITCODE" }
+            } finally { Remove-Item -LiteralPath $plan.FullName -ErrorAction SilentlyContinue }
+        } else {
+            $report.stage = 'clear_disk'
+            $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
+            $disk | Clear-Disk -RemoveData -RemoveOEM -Confirm:$false -ErrorAction Stop
+            $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
+            if ($disk.PartitionStyle -eq 'RAW') {
+                $disk | Initialize-Disk -PartitionStyle MBR -ErrorAction Stop | Out-Null
+            } elseif ($disk.PartitionStyle -ne 'MBR') {
+                throw 'Disk was not cleared to RAW/MBR'
+            }
+            $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
+            $report.stage = 'create_partition'
+            $partition = $disk | New-Partition -UseMaximumSize -Offset 1MB -DriveLetter $request.drive -ErrorAction Stop
+            $report.stage = 'format_volume'
+            $partition | Format-Volume -FileSystem $request.filesystem -NewFileSystemLabel 'RESC_USB' -Confirm:$false -Force -ErrorAction Stop | Out-Null
         }
-        $disk = Get-Disk -UniqueId $identity.unique_id -ErrorAction Stop
-        $partition = $disk | New-Partition -UseMaximumSize -Offset 1MB -DriveLetter $request.drive -ErrorAction Stop
-        $partition | Format-Volume -FileSystem $request.filesystem -NewFileSystemLabel 'RESC_USB' -Confirm:$false -Force -ErrorAction Stop | Out-Null
+        $report.stage = 'verify_volume'
         $after = Get-CheckedTarget $request.drive
         foreach ($field in @('number','unique_id','serial','size','sector_size')) {
             if ($after.$field -cne $identity.$field) { throw 'Device identity changed after format' }
         }
         if ((Get-Disk -UniqueId $identity.unique_id).PartitionStyle -ne 'MBR') { throw 'MBR readback failed' }
         if ((Get-Volume -DriveLetter $request.drive).FileSystem -ine $request.filesystem) { throw 'Filesystem readback failed' }
+        if ($null -ne $diskpartSize) {
+            $partition = Get-Partition -DriveLetter $request.drive
+            if ($partition.Offset -ne 1MB -or $partition.Size -ne $diskpartSize * 1MB) {
+                throw 'Partition geometry differs from the DiskPart preview'
+            }
+        }
         $identity = $after
     }
+    $report.stage = 'verify_canary_t1'
     Add-Type -TypeDefinition @'
 using System.Security.Cryptography;
 public static class RescCanary {

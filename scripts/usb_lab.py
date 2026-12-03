@@ -8,8 +8,10 @@ import re
 import subprocess
 
 
-def confirmation(inventory, operation, filesystem):
+def confirmation(inventory, operation, filesystem, diskpart_size_mib=None):
     plan = {"device": inventory, "operation": operation, "filesystem": filesystem}
+    if diskpart_size_mib is not None:
+        plan["diskpart_size_mib"] = diskpart_size_mib
     return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
 
 
@@ -30,6 +32,8 @@ def main():
     parser.add_argument("operation", choices=("format", "write-canary"))
     parser.add_argument("--drive", required=True, help="USB drive letter, e.g. D:")
     parser.add_argument("--filesystem", choices=("exfat", "fat32"), default="exfat")
+    parser.add_argument("--diskpart-size-mib", type=int,
+                        help="Format with DiskPart at 1 MiB offset and this explicit partition size")
     parser.add_argument("--confirm", help="Exact SHA-256 token printed by the preview")
     parser.add_argument("--data-loss-accepted", action="store_true")
     args = parser.parse_args()
@@ -40,11 +44,16 @@ def main():
             raise ValueError("Expected a drive letter")
         drive = args.drive[0].upper()
         request = {"operation": args.operation, "drive": drive, "filesystem": args.filesystem}
+        if args.diskpart_size_mib is not None:
+            if args.operation != "format" or args.diskpart_size_mib <= 0:
+                raise ValueError("--diskpart-size-mib requires format and a positive size")
+            request["diskpart_size_mib"] = args.diskpart_size_mib
         inventory = worker(dict(request, execute=False))
-        token = confirmation(inventory, args.operation, args.filesystem)
+        token = confirmation(inventory, args.operation, args.filesystem, args.diskpart_size_mib)
         if args.confirm is None:
             print(json.dumps({"execute": False, "device": inventory,
                               "operation": args.operation, "filesystem": args.filesystem,
+                              "diskpart_size_mib": args.diskpart_size_mib,
                               "confirmation": token,
                               "format_erases_entire_disk": args.operation == "format",
                               "canary_bytes": 4 * 1024**2}, indent=2))

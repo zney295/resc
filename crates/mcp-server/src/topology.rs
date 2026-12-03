@@ -82,7 +82,9 @@ pub fn read_layout<R: RawStorageReader>(
             backup_valid = false;
         }
     }
-    if mbr.is_gpt_protective {
+    // A damaged protective MBR must not hide independently validated GPT entries.
+    // Keep the existing layout when a populated, valid legacy MBR is present.
+    if partitions.is_empty() {
         if primary_valid {
             partitions = headers[0]
                 .as_ref()

@@ -20,6 +20,11 @@ thiếu ngắn gọn: OS/thông báo nguyên văn; dung lượng thực OS báo;
 video hoặc tài liệu nếu người dùng không biết. Nhiều case có thể cùng xuất hiện.
 Không yêu cầu đủ mọi field mới làm bước chỉ đọc độc lập đã có đủ căn cứ.
 
+Nếu USB báo RAW hoặc file biến mất ngay sau một lần copy và cắm lại, ghi nhận
+đây là ca nghi lỗi lưu dữ liệu sau reconnect. Ưu tiên kiểm tra đúng thiết bị và
+so với bản gốc nếu còn, kể cả khi file thử chỉ là một ZIP nhỏ.
+Xem [quy trình cho ca copy rồi cắm lại](references/persistence-lab.md#usb-báo-raw-sau-khi-copy-file-và-cắm-lại).
+
 Phân biệt `user_reported`, `observed`, `derived`, `not_tested`. Ảnh chụp một
 báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên máy hiện tại.
 
@@ -32,6 +37,9 @@ báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên
    Trên phiên thiết bị Windows mở được, dùng `storage_diagnostics: true` để lấy
    mô tả thiết bị và trạng thái chống ghi. Khi có binary phù hợp, xem
    [phân tích tĩnh REA và IOCTL](references/rea-binary-and-ioctl-analysis.md).
+   Nếu Windows báo Access denied khi mở PhysicalDrive của USB đã xác minh,
+   chạy [probe-usb qua UAC](references/windows-usb.md#đọc-đối-chứng-qua-uac)
+   để kiểm tra một vùng trước khi quyết định acquisition.
 2. **Tin cậy đầu vào:** nếu reader không đồng ý hoặc 00/FF chiếm ưu thế, kiểm tra
    cùng identity, địa chỉ, độ dài, geometry, overlay revision và acquisition map.
    Dùng [reader controls](references/reader-controls.md); chưa biết reader đúng thì
@@ -62,6 +70,8 @@ báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên
    `usb_format_verify.py format` hoặc `write-canary` sau khi người dùng đã xác nhận
    đúng serial/dung lượng/thiết bị từ preview và chấp nhận mất dữ liệu khi format.
    Mã xác nhận của preview ràng buộc thiết bị, không thay cho sự đồng ý của người dùng.
+   Nếu tạo phân vùng thất bại, lấy lại inventory rồi chọn [phương án theo lỗi quan sát](references/persistence-lab.md#windows-từ-chối-tạo-phân-vùng).
+   Kiểm chứng lại sau khi tháo an toàn và cắm lại trước khi kết luận dùng lại được.
    Nếu người vận hành đã thu các ảnh T0/T1/T2 và tệp canary, dùng
    `scripts/usb_format_verify.py` để đối chiếu MBR, boot và hash đã cung cấp.
 10. Báo [kết quả/handoff](references/report-and-handoff.md): số file thực sự lấy

@@ -22,6 +22,7 @@
     "scripts/resc_cli.py",
     "scripts/mcp_server_engine.py",
     "scripts/disk_header_inspector.py",
+    "scripts/probe_usb.py",
     "scripts/driver_and_device_manager.py",
     "scripts/format_recovery_engine.py",
     "scripts/recovery.py",

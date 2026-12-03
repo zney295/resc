@@ -18,7 +18,7 @@ SKILLS = ("recovery-triage", "disk-forensics", "filesystem-repair",
 RUNTIME_FILES = ("disk_header_inspector.py", "driver_and_device_manager.py",
                  "format_recovery_engine.py", "resc_cli.py", "recovery.py",
                  "evidence_audit.py", "rescue.py", "usb_format_verify.py",
-                 "usb_lab.py", "usb_lab.ps1", "mcp_server_engine.py")
+                 "usb_lab.py", "usb_lab.ps1", "mcp_server_engine.py", "probe_usb.py")
 BEGIN = "# BEGIN resc managed MCP"
 END = "# END resc managed MCP"
 

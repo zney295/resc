@@ -409,6 +409,17 @@ mod tests {
     }
 
     #[test]
+    fn backup_gpt_locates_partitions_after_loss_of_mbr_and_primary() {
+        let mut image = gpt_image();
+        image[..1024].fill(0);
+        let layout = crate::topology::read_layout(&mut disk(image, 512), 512).unwrap();
+        assert!(layout.backup_valid && !layout.primary_valid && !layout.mbr_valid);
+        assert_eq!(layout.partitions.len(), 1);
+        assert_eq!(layout.partitions[0].start_lba, 40);
+        assert_eq!(layout.partitions[0].sector_count, 21);
+    }
+
+    #[test]
     fn gpt_backup_repair_regenerates_locations_and_crc_without_applying() {
         let mut image = gpt_image();
         image[512 + 16] ^= 1;

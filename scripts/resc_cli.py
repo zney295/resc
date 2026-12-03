@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 COMMANDS = {"header": "disk_header_inspector", "driver": "driver_and_device_manager",
+            "probe-usb": "probe_usb",
             "format-recover": "format_recovery_engine", "usb-verify": "usb_format_verify",
             "audit": "evidence_audit", "recover": "recovery", "rescue": "rescue"}
 ROOT = Path(__file__).resolve().parents[1]

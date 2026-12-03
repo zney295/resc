@@ -504,20 +504,37 @@ impl<R: RawStorageReader> Read for VirtualDiskOverlay<R> {
         while done < amount {
             let lba = self.position / self.sector_size as u64;
             let offset = (self.position % self.sector_size as u64) as usize;
-            if offset == 0 && amount - done >= self.sector_size {
-                let count = ((amount - done) / self.sector_size).min(65536 / self.sector_size);
+            let remaining = &mut output[done..amount];
+            let result = if offset == 0 && remaining.len() >= self.sector_size {
+                let count = (remaining.len() / self.sector_size).min(65536 / self.sector_size);
                 let bytes = count * self.sector_size;
-                self.read_sectors(lba, count, &mut output[done..done + bytes])?;
-                done += bytes;
-                self.position += bytes as u64;
+                self.read_sectors(lba, count, &mut remaining[..bytes])
+                    .map(|()| bytes)
             } else {
                 let mut sector = vec![0; self.sector_size];
-                self.read_sectors(lba, 1, &mut sector)?;
-                let bytes = (self.sector_size - offset).min(amount - done);
-                output[done..done + bytes].copy_from_slice(&sector[offset..offset + bytes]);
-                done += bytes;
-                self.position += bytes as u64;
-            }
+                self.read_sectors(lba, 1, &mut sector).map(|()| {
+                    let bytes = (self.sector_size - offset).min(remaining.len());
+                    remaining[..bytes].copy_from_slice(&sector[offset..offset + bytes]);
+                    bytes
+                })
+            };
+            let bytes = match result {
+                Ok(bytes) => bytes,
+                Err(_) if done > 0 => return Ok(done),
+                // read_exact retries Interrupted; a cancelled operation cannot resume.
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && self
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire)) =>
+                {
+                    return Err(io::Error::other(error))
+                }
+                Err(error) => return Err(error),
+            };
+            done += bytes;
+            self.position += bytes as u64;
         }
         Ok(done)
     }
@@ -649,6 +666,37 @@ mod tests {
             buf[..count * SECTOR_SIZE].copy_from_slice(&self.data[start..end]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn stream_reports_readable_prefix_before_io_failure() {
+        for size in [512, 4096] {
+            let mut overlay =
+                VirtualDiskOverlay::with_sector_size(MockDisk::new(256), size).unwrap();
+            // The image becomes shorter after the session records its capacity.
+            overlay.physical_reader.data.truncate(65536);
+            let mut bytes = vec![0; 65536 + size];
+            assert_eq!(overlay.read(&mut bytes).unwrap(), 65536);
+            assert!(bytes[..65536].iter().all(|&b| b == 0xaa));
+            assert_eq!(overlay.stream_position().unwrap(), 65536);
+            assert_eq!(
+                overlay.read(&mut bytes[..size]).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_stream_read_is_terminal_for_read_exact() {
+        let mut overlay = VirtualDiskOverlay::new(MockDisk::new(2)).unwrap();
+        let mut op = overlay.operation(Arc::new(AtomicBool::new(true)));
+        // read_exact automatically retries Interrupted.
+        assert_ne!(
+            op.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(op.read_exact(&mut [0; 1]).is_err());
+        assert_eq!(op.stream_position().unwrap(), 0);
     }
 
     #[test]

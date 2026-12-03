@@ -5,6 +5,22 @@
 quyền format, F3/MPTool hay ghi mẫu lên thiết bị cần cứu. Nếu chưa có quyền ghi
 trên media xác định thì chỉ chuẩn bị kế hoạch và đọc các bằng chứng đã có.
 
+## USB báo RAW sau khi copy file và cắm lại
+
+1. Hỏi người dùng file gốc còn ở đâu, tên, kích thước và có dùng Safely Remove
+   trước khi rút hay không. Khi có bản gốc trên ổ khỏe, tính SHA-256 từ bản đó.
+   Ghi nhận việc copy trước đó theo lời người dùng nếu thiếu log hoặc hash.
+2. Nếu file còn mở được sau khi cắm lại, đối chiếu kích thước và SHA-256 với
+   bản gốc. Một ZIP nhỏ đủ để phát hiện sai khác của chính file thử và chỉ
+   kiểm tra lượng dữ liệu đã ghi. Nếu volume RAW, xác minh serial, dung lượng
+   và chạy phép đọc đối chứng chỉ đọc trước.
+3. Cùng vùng đọc ra hash khác nhau thì ghi nhận đường đọc thiếu ổn định.
+   Các mẫu 00/FF hoặc một lần tìm không ra ZIP chưa xác nhận USB rỗng.
+   Phân biệt việc Windows mất cả volume với việc chỉ một file bị hỏng.
+4. Khi người dùng chỉ muốn thử khả năng dùng lại, xác nhận họ đã giữ các file
+   cần thiết rồi tiếp tục quy trình preview USB bên dưới. Sau khi được duyệt,
+   kiểm tra hash sau flush và lần nữa sau khi tháo an toàn, cắm lại.
+
 ## Trước lab có ghi
 
 ### CLI thực thi có xác nhận
@@ -21,7 +37,8 @@ Lệnh format tạo MBR, một phân vùng rồi tự ghi bốn tệp mẫu 1 Mi
 ghi mẫu trên USB đã định dạng, sau đó thêm `--confirm TOKEN` khi được chấp thuận.
 Mỗi tệp có dữ liệu ngẫu nhiên không chứa 00/FF, được flush và đọc lại đối chiếu
 SHA-256. Manifest có bản trên USB và bản độc lập tại `%LOCALAPPDATA%/resc/usb-lab`.
-Lỗi sau khi bắt đầu ghi để lại trạng thái FAILED_PARTIAL, không tự thử format lại.
+Lỗi sau khi bắt đầu ghi để lại trạng thái `FAILED_PARTIAL` và bước thất bại.
+Đọc trạng thái hiện tại trước khi chọn cách tiếp theo.
 T1 thành công trả `T1_VERIFIED_T2_PENDING`. Bốn tệp là bốn vùng logic, không
 chứng minh bốn LBA vật lý hoặc toàn bộ dung lượng. Cần tháo an toàn, cắm lại và
 đọc đối chiếu với manifest ngoài USB để xác minh T2.
@@ -30,6 +47,37 @@ Ghi chính xác device identity/serial/capacity, mục tiêu (recovery hay reuse
 trạng backup/hash/map, những gì chưa lấy được, ảnh nguồn bảo quản và output ổ
 khác. Xác nhận thiết bị được phép mất nội dung và đúng đích lab; không mặc định
 USB đối chứng là media có thể xóa. Không chạy thử nghiệm lên system/boot disk.
+
+### Windows từ chối tạo phân vùng
+
+Nếu `New-Partition` báo `The specified offset is not valid`, lấy lại inventory
+theo serial/UniqueId. Kiểm tra offset, kích thước, vùng trống và ký tự ổ.
+Volume biến mất khỏi Explorer nhưng disk và volume GUID còn tồn tại có thể chỉ
+cần gán lại ký tự sau khi xác minh đúng phân vùng và ký tự chưa bị dùng.
+
+Nếu thiết bị vẫn báo dung lượng ổn định và người dùng đã cho phép xóa đúng USB,
+có thể thử DiskPart với offset 1 MiB và kích thước phân vùng cố định. Tính kích
+thước từ dung lượng thực thu được, trừ phần đầu và biên muốn chừa cuối ổ.
+Ví dụ cho USB báo 15.000 MiB, chừa 1 MiB đầu và 3 MiB cuối:
+
+```powershell
+python scripts/usb_format_verify.py format --drive D: --filesystem exfat --diskpart-size-mib 14996
+```
+
+Dùng token từ preview này khi thực thi. CLI kiểm tra lại đúng thiết bị, ranh giới
+phân vùng và exFAT trước khi ghi mẫu. Đổi cả công cụ lẫn kích thước có thể giúp
+hoàn tất format, nhưng chưa xác định yếu tố nào gây lỗi ban đầu. Hai sector
+MBR/VBR đọc khớp sau raw-format chưa kiểm được FAT, bitmap, up-case table hoặc T2.
+
+### Sau khi tháo an toàn và cắm lại
+
+Xác minh lại đúng USB theo serial/UniqueId, rồi kiểm tra phân vùng, filesystem,
+và từng hash từ manifest lưu ngoài USB. Nếu phân vùng còn nhưng filesystem lại
+RAW hoặc thư mục mẫu không truy cập được, ghi rõ file nào không đọc được và
+đánh dấu T2 thất bại. Giữ manifest T1 và kết quả T2. Một kết quả như vậy đủ
+để dừng lặp format với cùng cấu hình và kết luận USB chưa đáng tin để lưu file.
+Xác định nguyên nhân cụ thể cần thêm bằng chứng. Chuỗi model chung hoặc VID/PID
+do USB báo riêng lẻ chưa đủ để xác định controller hoặc chọn firmware.
 
 ### Ba mốc quan sát
 
