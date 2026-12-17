@@ -594,7 +594,8 @@ impl DiskForensicsServer {
             params.partition_start_lba < session.total_sectors,
             "Partition is outside source"
         );
-        bail!("NotImplemented: deleted-record and journal scanning ($UsnJrnl/$LogFile/FAT allocation history)")
+        self.handle_start_async_disk_job(&json!({"session_id":params.session_id,"job_type":"NTFS_USN_SCAN",
+            "params":{"partition_start_lba":params.partition_start_lba,"start_record":params.start_record,"max_records":params.max_records}})).await
     }
 
     async fn handle_start_async_disk_job(&self, args: &Value) -> Result<Value> {
@@ -745,24 +746,36 @@ impl DiskForensicsServer {
                 while disk.history().len()>checkpoint { disk.rollback_last_patch()?; }
                 return Err(error);
             }
-            let mut errors=Vec::new();
-            let mut candidates = if let Some(lba)=params.partition_start_lba { vec![lba] } else {
-                match crate::topology::read_layout(&mut *disk,session.sector_size) {
-                    Ok(layout) if layout.partitions.len()<=16 => layout.partitions.iter().map(|p|p.start_lba).collect::<Vec<_>>(),
-                    Ok(_) => { errors.push("Specify partition_start_lba when more than 16 partitions exist".to_string());Vec::new() }
-                    Err(error) => { errors.push(error.to_string().chars().take(200).collect());Vec::new() }
-                }
-            };
-            if params.partition_start_lba.is_none() {
-                if let Some(to)=params.to_lba {candidates.push(to);}
-                candidates.push(0);
-            }
-            candidates.sort_unstable(); candidates.dedup();
+            let mut errors = Vec::new();
             let mut mount = None;
-            for lba in candidates {
-                match crate::native_fs::validate_mount(&mut *disk,lba) {
-                    Ok(report) => {mount=Some(json!({"partition_start_lba":lba,"root":report}));break}
-                    Err(error) => if errors.len()<4 {errors.push(error.to_string().chars().take(200).collect::<String>())},
+            // Read the patched layout once, including for an explicitly selected volume.
+            match crate::topology::read_layout(&mut *disk, session.sector_size) {
+                Err(error) => errors.push(error.to_string().chars().take(200).collect::<String>()),
+                Ok(layout) => {
+                    let mut candidates = if let Some(lba) = params.partition_start_lba {
+                        vec![lba]
+                    } else {
+                        let mut probes = vec![0];
+                        probes.extend(params.to_lba);
+                        if layout.partitions.len() <= 16 {
+                            probes.extend(layout.partitions.iter().map(|p| p.start_lba));
+                        } else {
+                            errors.push("Specify partition_start_lba when more than 16 partitions exist".to_string());
+                        }
+                        probes
+                    };
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    for lba in candidates {
+                        match crate::native_fs::validate_mount(&mut *disk, lba, &layout) {
+                            Ok(report) => {
+                                mount = Some(json!({"partition_start_lba":lba,"root":report}));
+                                break;
+                            }
+                            Err(error) if errors.len() < 4 => errors.push(error.to_string().chars().take(200).collect()),
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
             Ok(json!({"session_id":session.session_id,"patches_applied":disk.history().len()-checkpoint,"total_active_patches":disk.patch_count(),
@@ -776,7 +789,12 @@ impl DiskForensicsServer {
         ensure!(
             matches!(
                 params.mode.as_str(),
-                "CARVE_BY_LBA_RANGES" | "CARVE_BY_BYTE_RANGES" | "TSK_TREE_EXTRACT"
+                "CARVE_BY_LBA_RANGES"
+                    | "CARVE_BY_BYTE_RANGES"
+                    | "TSK_TREE_EXTRACT"
+                    | "NTFS_DELETED_EXTRACT"
+                    | "EXFAT_DELETED_EXTRACT"
+                    | "NTFS_STREAM_EXTRACT"
             ),
             "NotImplemented: extraction mode {}",
             params.mode

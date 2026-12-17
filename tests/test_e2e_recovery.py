@@ -151,7 +151,13 @@ def run_all_e2e_tests():
             for patch in [{"lba":0,"offset":513,"hex_data":"aa"},{"lba":0,"offset":511,"hex_data":"aabb"},{"lba":0,"offset":0,"hex_data":"xyz"},{"lba":999999,"offset":0,"hex_data":"aa"}]:
                 client.error("virtual_patch_and_verify",{"session_id":sid,"patches":[patch]})
             client.error("virtual_patch_and_verify",{"session_id":sid},"No patches")
-            client.error("scan_filesystem_journals",{"session_id":sid,"partition_start_lba":0},"NotImplemented")
+            journal = client.call_tool("scan_filesystem_journals", {"session_id":sid,"partition_start_lba":0})
+            try:
+                client.wait(journal["job_id"])
+            except RuntimeError as error:
+                assert "Invalid NTFS boot" in str(error),error
+            else:
+                raise AssertionError("USN scan accepted a fake boot sector")
             client.error("start_async_disk_job",{"session_id":sid,"job_type":"UNKNOWN"},"NotImplemented")
             passed("No fake mount success, malformed patches rejected, unknown jobs and journals fail explicitly")
             source=root/"recovered_file.bin";source.write_bytes(b"A"*4096)

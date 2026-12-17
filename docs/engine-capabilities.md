@@ -38,7 +38,9 @@ See [the connection/setup guide](two-computer-rescue.vi.md).
 `recovery.py triage --acquisition-manifest sealed.json|received.json` verifies the
 image/map hashes and includes acquisition status/unresolved bytes. This does not
 import ddrescue map ranges into the native MCP bad-sector map. Preserve both
-acquisition and recovery manifests. The historical Rust external adapters and
+acquisition and recovery manifests. For extraction, pass the manifest again
+to verify both artifacts and send the map and expected digest to the worker.
+The historical Rust external adapters and
 raw-device export guards described below remain unchanged.
 
 ## Addressing and read-only access
@@ -91,7 +93,11 @@ an immutable acquisition and retain its independently computed hash.
 
 ## Native validation and asynchronous extraction
 
-Partition-bounded streams pass the overlay directly to `ntfs` and `fatfs`. FAT's
+Partition-bounded streams pass the overlay directly to `ntfs` and `fatfs`.
+When the selected start LBA matches a validated MBR/GPT entry, mount verification
+and tree extraction reject a BPB volume length beyond that entry. Both read the
+current overlay layout. An orphan start with no matching entry has only the
+image boundary and the declared volume length as limits. FAT's
 required `Write` adapter rejects every write. `mount_status: SUCCESS` requires
 boot parsing, root-index traversal, and at least one valid file entry. `UNVERIFIED`
 leaves virtual patches applied and returns bounded diagnostics. Empty filesystems
@@ -108,14 +114,84 @@ is held; background jobs waiting for it remain cancellable.
 
 | Extraction mode | Behavior |
 | --- | --- |
-| `TSK_TREE_EXTRACT` | Compatibility name for native NTFS/FAT allocated user-file extraction through the overlay; `params: {partition_start_lba}` |
+| `TSK_TREE_EXTRACT` | Native NTFS/FAT/exFAT/clean EXT4 allocated user-file extraction through the overlay with `params: {partition_start_lba}` |
+| `EXFAT_DELETED_EXTRACT` | Recheck a deleted entry using `partition_start_lba`, `entry_id`, optional `filename` |
+| `NTFS_STREAM_EXTRACT` | Sparse, LZNT1 and EFS AES-256. Requires `partition_start_lba`, `record_number`, `sequence_number`. Optional `deleted`, `filename`, `expected_sha256`. EFS requires the digest and host FEK |
+| `NTFS_DELETED_EXTRACT` | Recheck one deleted base record using `partition_start_lba`, `record_number`, `sequence_number`, optional `filename` |
+| `CARVE_BY_BYTE_RANGES` | Ordered byte ranges, optional filename and `require_video_samples` |
 | `CARVE_BY_LBA_RANGES` | Streams supplied ranges, `params: {ranges: [{start_lba, count}], filename?: string}`; validates every range against capacity |
 
 Tree quotas are 10,000 files, 8 GiB total, depth 64, bounded parser I/O/index work
 and at most 65,536 provenance extents per file. Exceeding a quota is an error.
-Deleted entries, alternate streams, NTFS system files, compressed/encrypted/sparse
-attributes and attribute-list streams are unsupported for extraction. Raw ranges
+Tree extraction excludes deleted entries, alternate streams, NTFS system files,
+EFS and attribute-list streams. Up to 256 supported NTFS sparse or LZNT1 files
+can be processed per tree. Raw ranges
 do not infer file lengths or certify format validity.
+
+### Allocated exFAT and deleted NTFS
+
+The [exFAT reader](../crates/mcp-server/src/exfat.rs) checks boot-region
+checksums, signatures and heap bounds. Conflicting valid copies fail. A valid
+backup can substitute for a damaged primary on a single-FAT volume. With two
+FATs, only the primary identifies the active FAT and corresponding bitmap.
+The reader follows FAT chains or contiguous NoFatChain allocations, checks
+entry-set checksums and names against the checksum-verified volume up-case
+table, and verifies the full allocation against the active bitmap before export.
+Cycles, cross-links, unsafe names and inconsistent lengths fail closed.
+Only initialized bytes have source extents. A file's suffix beyond ValidDataLength
+is represented by logical zeros and a separate `logical_zero_tail` manifest
+field. The preflight budget is 128 MiB of directory and system streams,
+4,194,304 claimed clusters, 10,000 entries, and 262,144 file extents per tree.
+The separate deleted-entry scan reconstructs in-use bits in memory and checks
+the original entry-set checksum, name hash and free clusters. Only files in
+live directories with an intact contiguous allocation or FAT chain qualify.
+The location and entry bytes determine the entry ID. The payload is unverified.
+
+`NTFS_DELETED_SCAN` reads the NTFS 3.1 MFT stream via mapping pairs,
+checks FILE fixups, base record identity, unnamed DATA and both allocation
+bitmaps. Use `next_record` to continue the scan and `next_cursor` to page
+through hits within one job. A hit marked `extractable` still needs a separate
+extraction request. The worker checks sequence, record state and allocation
+again, resolves resident fixup bytes and trims nonresident runs to logical EOF.
+Previously overwritten data can appear free again. Limits include 256 MiB of
+records per request, 16 MiB MFT bitmap, 64 MiB volume bitmap and 8 GiB per
+candidate. Incomplete, compressed, encrypted, sparse and attribute-list streams
+are excluded from this basic mode. Both filesystem paths hold the overlay during traversal.
+
+### Other stream formats and EXT4
+
+The [NTFS stream reader](../crates/mcp-server/src/ntfs_deleted/special.rs)
+rechecks both bitmaps and record identity. It accepts NTFS LZNT1 compression
+units of 16 clusters up to 4 KiB each, sparse holes, and EFS AES-256 with a
+32-byte raw file encryption key via a local host file. Use the CLI option
+`--efs-key-file` with a known plaintext `--expected-sha256`. Never send a key
+through MCP. PFX import and volume unlocking are excluded. Version 2 sidecars
+describe each transformed range and its physical inputs. A missing input in
+an acquisition map aborts transformed export. At most 65,536 transformed
+ranges and 262,144 physical inputs are supported per NTFS stream.
+
+The [EXT4 reader](../crates/mcp-server/src/ext4.rs) requires a clean volume
+with file types, extents, metadata checksums and 1/2/4 KiB blocks. It verifies
+superblock, descriptor, bitmap, inode, extent node and directory checksums.
+Linear directories only. No journal replay, undelete, inline data, legacy
+indirect blocks or fscrypt. Special entries including symlinks are skipped
+and reported as partial. The metadata budget is 128 MiB and 262,144 extents.
+EXT4 support covers diagnosis and extraction, excluding virtual repair.
+
+### Per-file acquisition coverage
+
+All extraction modes accept optional `params.acquisition_map` (regular map
+path) and `acquisition_map_sha256`. Use a complete, ordered, zero-based map
+in image byte coordinates with no gaps or overlaps, up to 64 MiB. Only `+`
+is resolved. The manifest maps `?`, `*`, `/` and `-` to exact source and
+output byte intervals under `acquisition.unresolved_ranges`. Limits are
+1,000,000 coalesced unknown intervals and 65,536 intersections per file.
+Affected jobs return `status: partial` and the CLI exits 2. The reported
+recovered byte total excludes unresolved bytes and exFAT logical zeros.
+Map coverage concerns payload bytes. It does not certify every metadata read.
+The exFAT and deleted NTFS exporters additionally reject missing critical
+metadata including allocation bitmaps. A standalone map cannot establish
+image identity. Use a sealed acquisition manifest when available.
 
 ## Output guards, manifests and commit recovery
 
@@ -150,6 +226,10 @@ release the overlay between chunks and fail on a changed patch revision.
 | --- | --- | --- |
 | `SIMD_MAGIC_CARVE` | Signature discovery with at least 64-byte chunk overlap and duplicate suppression | Optional `start_lba`, `end_lba` (exclusive), or `count_sectors` |
 | `SIMD_VBR_HUNT` | Examines every sector in the requested range for NTFS/FAT boot candidates | Same range parameters |
+| `NTFS_DELETED_SCAN` | Deleted MFT base record candidates and allocation state | Required `partition_start_lba`, optional `start_record` (default 16), `max_records` (1..65536, default 4096) |
+| `NTFS_USN_SCAN` | Live $Extend/$UsnJrnl:$J stream, USN v2/v3, up to 256 MiB allocated bytes. Also exposed through `scan_filesystem_journals` | Same MFT bounds as NTFS_DELETED_SCAN |
+| `NTFS_STREAM_SCAN` | Identify special unnamed NTFS data streams in allocated and deleted base records | Same MFT bounds as NTFS_DELETED_SCAN |
+| `EXFAT_DELETED_SCAN` | Deleted entries in live directories. Up to 10,000 hits and 4,194,304 deleted cluster checks | Required `partition_start_lba` |
 | `METADATA_WITHOUT_VBR` | Validates FAT32 directory anchors, exFAT entry-set checksums, and NTFS directory index records with update-sequence fixups | Same range parameters |
 | `FRAGMENT_PREFILTER` | Entropy/boundary scoring of real candidate blocks; reports five best candidates | Required `first_fragment_end_lba`; optional `candidate_start_lba`, `candidate_end_lba`, `cluster_sectors` (power of two, 1..128) |
 | `DD_RESCUE_CLONE` | Native image block copy plus mapfile, with per-sector fallback after failed reads | Required `destination_image`; optional `mapfile` |
@@ -167,14 +247,21 @@ The metadata job reports counts and an evidence ID equal to the job ID. Its
 `<job_id>_evidence.json` records scan coverage, sector size, overlay revision,
 SHA-256 of the scanned overlay bytes, and SHA-256 of the hit spool. The NTFS
 parser checks sector-aligned INDX blocks up to 4096 bytes. exFAT sets must be
-physically contiguous and within the scan range. FAT32 layout candidates come
+physically contiguous and within the scan range. The parser checks the set
+checksum, stream and name allocation flags, filename characters, cluster and
+length consistency, and directory size constraints. It does not validate
+NameHash with the volume up-case table or consult an allocation bitmap.
+FAT32 layout candidates come
 from pairs of adjacent detected directory anchors and need corroboration.
 Validated metadata can identify a name or cluster reference. Allocation and
 file contents still require independent verification.
 
 `python scripts/evidence_audit.py verify-artifact MANIFEST ARTIFACT` checks the matching
-extraction or scan artifact against its manifest. Keep the evidence and original
-acquisition separately to verify provenance.
+extraction or scan artifact against its manifest. For a metadata scan, append
+`--scan-image IMAGE` to independently hash the recorded [start_lba, end_lba)
+window and compare it with the overlay digest. A raw image can differ from
+the virtual view if patches affect the window. The verifier does not replay the
+WAL or re-parse hits from the image. Without this option `scan_image` is null.
 
 At most four jobs run concurrently; up to 128 job records are retained, evicting
 finished records when needed. Up to 32 sessions can be opened per process.
@@ -207,7 +294,7 @@ Tool responses, including the JSON-RPC envelope, remain under 5 KB. `tools/list`
 is a capability catalog and can exceed this budget. Input lines are limited to
 256 KiB; notifications receive no response and unknown arguments are rejected.
 The launcher runs only an existing local binary; unverified automatic downloads
-are disabled. Journal/NTFS-deleted-record scanning, exFAT/EXT4 tree extraction, old inode and
+are disabled. Journal replay, old inode and
 PhotoRec aliases, and unsafe legacy subprocess adapters return `NotImplemented`.
 Fragment scores are heuristics, not calibrated probabilities or format validation.
 
@@ -219,6 +306,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked
 python tests/test_e2e_recovery.py
+python tests/test_recovery_upgrades.py
+python tests/test_advanced_recovery.py
 python tests/test_evidence_audit.py
 python tests/test_usb_format_verify.py
 python tests/test_recovery_skills.py
@@ -240,10 +329,15 @@ Validate acquisitions and exported formats independently before using evidence.
 
 ## General triage and MP4/MOV byte reconstruction
 
-`diagnose_recovery` samples boot structures, identifies MBR/GPT and NTFS/FAT32
-candidates, recognizes exFAT/BitLocker markers and proposes multiple recovery
+`diagnose_recovery` samples boot structures, identifies MBR/GPT and NTFS/FAT32/exFAT/EXT4
+candidates, recognizes BitLocker markers and proposes multiple recovery
 routes. It does not patch anything, diagnose hardware or infer encryption/TRIM
 from entropy. The sampled locations and partition truncation are explicit.
+If no sampled volume has recognized boot or superblock geometry or a sampled
+partition lacks it, diagnosis suggests `METADATA_WITHOUT_VBR`. The workbench
+runs this additional pass in `triage --deep` when suggested. To request only
+this scan use `scan --kind METADATA_WITHOUT_VBR`. Both honor the scan bounds
+and report `evidence_file` and `all_hits_file` on completion.
 
 `ISO_BMFF_BOX_SCAN` is an asynchronous streaming search for plausible
 ftyp/moov/mdat/moof headers. It carries cross-chunk signatures, reads 32/64-bit
@@ -255,9 +349,18 @@ possible. Size 0 is an unknown-to-end candidate, not an inferred file length.
 without exporting it. It checks box bounds, bounded container nesting and
 stco/co64 chunk starts against mdat payloads. It supports 32/64-bit box lengths
 and size 0 within the supplied view. It skips large media payloads by seeking.
-Budgets: 4096 boxes, depth 12 and 65536 offsets. `STRUCTURE_CONSISTENT` is not
-sample-extent verification, codec decoding, fragment-content identity or proof of
-complete recovery. Fragmented MP4 is explicitly deferred to an external demuxer.
+With stsc and stsz/stz2 it checks each track's sample byte ranges within mdat,
+intra-track chunk overlap and stts/stss counts or indices when present.
+Budgets are 4096 boxes, depth 12, 65536 offsets, 16 MiB of sample metadata
+and 1,048,576 samples. The offset-only compatibility result can still be
+`STRUCTURE_CONSISTENT` with `sample_extents_verified: false`. Set
+`require_video_samples: true` when carving to require full sample byte checks
+on the same overlay revision. This does not decode codecs, prove fragment
+identity or reconstruct missing moov. Fragmented MP4 needs an external demuxer.
+The separate [video CLI](../scripts/video_rebuild.py) tests permutations of
+2–6 supplied ranges using sample checks and FFmpeg, or up to 7 with a
+known SHA-256. It rejects ambiguous matches. It can rebuild a video-only
+AVC or MJPEG container from one complete mdat with a supplied frame rate.
 
 `CARVE_BY_BYTE_RANGES` accepts params `{ranges: [{source_byte_offset,
 length_bytes}], filename?}`. It copies 1..4096 non-overlapping source extents in

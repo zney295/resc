@@ -1,9 +1,12 @@
 //! Read-only disk forensics MCP server with native RAM-overlay filesystem access.
 //! `tools/list` describes implemented capabilities and explicit unsupported features.
 
+mod acquisition;
 mod byte_view;
 mod deleted_recovery;
 mod diagnostics;
+mod exfat;
+mod ext4;
 mod extraction;
 mod handlers;
 mod hit_store;
@@ -11,6 +14,7 @@ mod job_manager;
 mod jobs;
 mod manifest;
 mod native_fs;
+mod ntfs_deleted;
 mod partition_recovery;
 mod safe_output;
 mod session_store;

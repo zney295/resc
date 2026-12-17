@@ -2,6 +2,7 @@
 //! Uses seekable byte views: media payload is skipped, not loaded into memory.
 use serde::Serialize;
 use std::io::{self, Read, Seek, SeekFrom};
+mod samples;
 
 const MAX_BOXES: usize = 4096;
 const MAX_OFFSETS: usize = 65536;
@@ -26,6 +27,10 @@ pub struct VideoReport {
     pub fragmented_mp4: bool,
     pub chunk_offsets_checked: usize,
     pub chunk_offsets_outside_mdat: usize,
+    pub samples_checked: usize,
+    pub sample_tracks_checked: usize,
+    pub sample_extents_verified: bool,
+    pub first_sample_outside_mdat: Option<[usize; 3]>,
     pub issues: Vec<String>,
     pub decode_verified: bool,
 }
@@ -34,6 +39,9 @@ struct Parser<'a, R> {
     report: VideoReport,
     mdats: Vec<(u64, u64)>,
     offsets: Vec<u64>,
+    tables: Vec<samples::Tables>,
+    table_bytes: u64,
+    samples: usize,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -127,7 +135,9 @@ impl<R: Read + Seek> Parser<'_, R> {
                 b"mdia" => Some(b"trak"),
                 b"minf" => Some(b"mdia"),
                 b"stbl" => Some(b"minf"),
-                b"stco" | b"co64" => Some(b"stbl"),
+                b"stco" | b"co64" | b"stsc" | b"stsz" | b"stz2" | b"stts" | b"stss" => {
+                    Some(b"stbl")
+                }
                 _ => None,
             };
             if expected_parent.is_some_and(|expected| expected != parent) {
@@ -135,6 +145,30 @@ impl<R: Read + Seek> Parser<'_, R> {
             }
             if &kind == b"trak" {
                 self.report.tracks += 1;
+            }
+            if &kind == b"stbl" {
+                if self
+                    .tables
+                    .last()
+                    .is_some_and(|t| t.track == self.report.tracks)
+                {
+                    return Err(invalid("Duplicate sample table container"));
+                }
+                self.tables.push(samples::Tables::new(self.report.tracks));
+            }
+            if matches!(&kind, b"stsc" | b"stsz" | b"stz2" | b"stts" | b"stss") {
+                let size = next - payload;
+                if size > (16 << 20) - self.table_bytes {
+                    return Err(invalid("Sample table byte budget exceeded"));
+                }
+                self.table_bytes += size;
+                let mut data = vec![0; size as usize];
+                self.input.seek(SeekFrom::Start(payload))?;
+                self.input.read_exact(&mut data)?;
+                self.tables
+                    .last_mut()
+                    .ok_or_else(|| invalid("No sample table container"))?
+                    .parse(&kind, &data, &mut self.samples)?;
             }
             if &kind == b"mvex" {
                 self.report.fragmented_mp4 = true;
@@ -156,6 +190,17 @@ impl<R: Read + Seek> Parser<'_, R> {
                 }
                 if count as u64 * width as u64 != next - payload - 8 {
                     return Err(invalid("Chunk offset table length mismatch"));
+                }
+                let offsets = &mut self
+                    .tables
+                    .last_mut()
+                    .ok_or_else(|| invalid("No sample table container"))?
+                    .offsets;
+                if offsets
+                    .replace(self.offsets.len()..self.offsets.len() + count)
+                    .is_some()
+                {
+                    return Err(invalid("Duplicate chunk offset table"));
                 }
                 // Bounded table reads avoid one disk operation per chunk.
                 let mut data = vec![0; count * width];
@@ -203,6 +248,9 @@ pub fn analyze<R: Read + Seek>(input: &mut R, length: u64) -> io::Result<VideoRe
         },
         mdats: Vec::new(),
         offsets: Vec::new(),
+        tables: Vec::new(),
+        table_bytes: 0,
+        samples: 0,
     };
     if let Err(error) = parser.walk(0, length, 0, b"root") {
         if !matches!(
@@ -237,7 +285,28 @@ pub fn analyze<R: Read + Seek>(input: &mut R, length: u64) -> io::Result<VideoRe
     } else if r.tracks == 0 || r.chunk_offsets_checked == 0 {
         "INSUFFICIENT_SAMPLE_TABLES"
     } else {
-        "STRUCTURE_CONSISTENT"
+        for table in &parser.tables {
+            if let Err(error) = table.verify(&parser.offsets, &parser.mdats, r) {
+                r.issues.push(error.to_string());
+                break;
+            }
+        }
+        r.sample_extents_verified = r.issues.is_empty() && r.sample_tracks_checked == r.tracks;
+        if r.first_sample_outside_mdat.is_some() {
+            "SAMPLE_EXTENT_OUTSIDE_MDAT"
+        } else if !r.issues.is_empty() {
+            "INCONSISTENT_SAMPLE_TABLES"
+        } else if parser.tables.len() != r.tracks
+            || parser
+                .tables
+                .iter()
+                .any(|t| t.offsets.as_ref().is_none_or(|range| range.is_empty()))
+            || (r.sample_tracks_checked > 0 && !r.sample_extents_verified)
+        {
+            "INSUFFICIENT_SAMPLE_TABLES"
+        } else {
+            "STRUCTURE_CONSISTENT"
+        }
     }
     .into();
     Ok(parser.report)

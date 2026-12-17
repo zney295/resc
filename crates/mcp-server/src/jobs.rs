@@ -80,6 +80,17 @@ impl DeletedParams {
 
 pub fn validate_params(kind: &str, params: &Value, session: &RecoverySession) -> Result<()> {
     match kind {
+        "EXFAT_DELETED_SCAN" => {
+            let p = serde_json::from_value::<crate::extraction::Tree>(params.clone())?;
+            ensure!(
+                p.partition_start_lba < session.total_sectors,
+                "Partition outside source"
+            );
+        }
+        "NTFS_DELETED_SCAN" | "NTFS_USN_SCAN" | "NTFS_STREAM_SCAN" => {
+            serde_json::from_value::<crate::ntfs_deleted::Scan>(params.clone())?
+                .validate(session.total_sectors)?;
+        }
         "FAT32_DELETED_SCAN" => {
             serde_json::from_value::<DeletedParams>(params.clone())?
                 .validate(session.total_sectors)?;
@@ -168,6 +179,57 @@ impl Worker<'_> {
     }
     pub fn run(&self, kind: &str, params: Value) -> Result<Value> {
         match kind {
+            "EXFAT_DELETED_SCAN" | "NTFS_STREAM_SCAN" | "NTFS_USN_SCAN" => {
+                let mut disk = self.session.lock_for_job(self.cancel)?;
+                ensure!(
+                    disk.revision() == self.revision,
+                    "Overlay changed during scan"
+                );
+                let mut operation = disk.operation(Arc::clone(self.cancel));
+                let mut spool = self.hit_spool()?;
+                let result = if kind == "EXFAT_DELETED_SCAN" {
+                    crate::exfat::deleted::scan(
+                        &mut operation,
+                        serde_json::from_value::<crate::extraction::Tree>(params)?
+                            .partition_start_lba,
+                        |hit| {
+                            self.check_cancel()?;
+                            spool.append(hit)
+                        },
+                    )?
+                } else {
+                    crate::ntfs_deleted::journal::scan(
+                        &mut operation,
+                        serde_json::from_value(params)?,
+                        kind == "NTFS_STREAM_SCAN",
+                        |hit| spool.append(hit),
+                        || self.check_cancel(),
+                    )?
+                };
+                spool.finish()?;
+                Ok(result)
+            }
+            "NTFS_DELETED_SCAN" => {
+                let mut disk = self.session.lock_for_job(self.cancel)?;
+                ensure!(
+                    disk.revision() == self.revision,
+                    "Overlay changed during NTFS scan"
+                );
+                let mut operation = disk.operation(Arc::clone(self.cancel));
+                let mut spool = self.hit_spool()?;
+                let result = crate::ntfs_deleted::scan(
+                    &mut operation,
+                    serde_json::from_value(params)?,
+                    |done, total, hits| {
+                        self.check_cancel()?;
+                        self.manager.progress(self.id, done, total, hits);
+                        Ok(())
+                    },
+                    |hit| spool.append(hit),
+                )?;
+                spool.finish()?;
+                Ok(result)
+            }
             "FAT32_DELETED_SCAN" => self.deleted(serde_json::from_value(params)?),
             "SIMD_MAGIC_CARVE" | "SIMD_VBR_HUNT" | "ISO_BMFF_BOX_SCAN" => {
                 self.scan(kind, serde_json::from_value(params)?)

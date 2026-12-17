@@ -20,6 +20,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = ROOT / "target" / "release" / ("mcp-server.exe" if os.name == "nt" else "mcp-server")
 IMAGE_EXTENSIONS = {".img", ".dd", ".raw", ".bin", ".001"}
+DEEP_SCANS = ("SIMD_MAGIC_CARVE", "SIMD_VBR_HUNT", "ISO_BMFF_BOX_SCAN")
+METADATA_SCAN = "METADATA_WITHOUT_VBR"
 
 
 def sha256(path):
@@ -59,11 +61,15 @@ def source_path(args):
 
 
 class Client:
-    def __init__(self, binary, timeout=30):
+    def __init__(self, binary, timeout=30, *, fek=None):
         self.timeout = timeout
         self.responses = queue.Queue(maxsize=4)
         self.identifier = 0
-        self.process = subprocess.Popen([str(Path(binary).resolve(strict=True)), "--read-only-enforced"],
+        env = os.environ.copy()
+        env.pop("RESC_EFS_FEK_FILE", None)
+        if fek:
+            env["RESC_EFS_FEK_FILE"] = str(Path(fek).absolute())
+        self.process = subprocess.Popen([str(Path(binary).resolve(strict=True)), "--read-only-enforced"], env=env,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
 
@@ -155,6 +161,28 @@ def read_plan(args, source):
             raise ValueError('Plan phải là object {"ranges": [...]}')
         if plan.get("source_sha256") and sha256(source) != plan["source_sha256"]:
             raise ValueError("SHA-256 ảnh nguồn không khớp plan")
+        if "ordered_sha256" in plan:
+            # Bind plans produced by video_rebuild.py to the exact byte order.
+            digest = hashlib.sha256()
+            remaining = 256 << 20
+            if not 2 <= len(plan["ranges"]) <= 7:
+                raise ValueError("Invalid fragment count")
+            with source.open("rb") as stream:
+                for part in plan["ranges"]:
+                    offset, length = part["source_byte_offset"], part["length_bytes"]
+                    if (type(offset) is not int or type(length) is not int or offset < 0
+                            or not 0 < length <= remaining or offset + length > source.stat().st_size):
+                        raise ValueError("Invalid ordered fragment")
+                    stream.seek(offset)
+                    remaining -= length
+                    while length:
+                        block = stream.read(min(length, 1 << 20))
+                        if not block:
+                            raise ValueError("Short fragment read")
+                        digest.update(block)
+                        length -= len(block)
+            if digest.hexdigest() != plan["ordered_sha256"]:
+                raise ValueError("SHA-256 dữ liệu không khớp thứ tự mảnh đã xác minh")
         return plan
     if args.length is None:
         raise ValueError("Cần --plan hoặc cả --offset/--length; không đoán độ dài file từ signature")
@@ -177,6 +205,7 @@ def acquisition_evidence(manifest_path, source):
         if artifact.stat().st_size != expected["size"] or sha256(artifact) != expected["sha256"]:
             raise ValueError("Acquisition artifact hash/size mismatch: " + name)
     return {"status": acquisition["status"], "hashes_verified": True,
+            "map_sha256": acquisition["files"]["rescue.map"]["sha256"],
             "sector_size": acquisition.get("source", {}).get("sector_size"),
             "rescued_bytes": acquisition.get("rescued_bytes"),
             "unresolved_bytes": acquisition.get("unresolved_bytes"),
@@ -238,7 +267,10 @@ def main(argv=None):
     media.add_argument("file")
     media.add_argument("--decode", action="store_true")
     media.add_argument("--timeout", type=int, default=120)
-    for command in ["triage", "scan", "analyze-video", "analyze-file", "analyze-partition", "deleted-scan", "recover", "extract-tree", "clone"]:
+    ntfs_scans = {"NTFS_DELETED_SCAN", "NTFS_USN_SCAN", "NTFS_STREAM_SCAN"}
+    exports = {"extract-tree": "TSK_TREE_EXTRACT", "recover-ntfs": "NTFS_DELETED_EXTRACT",
+               "recover-exfat": "EXFAT_DELETED_EXTRACT", "recover-stream": "NTFS_STREAM_EXTRACT"}
+    for command in ["triage", "scan", "analyze-video", "analyze-file", "analyze-partition", "deleted-scan", "recover", *exports, "clone"]:
         sub = commands.add_parser(command)
         sub.add_argument("source", nargs="?")
         sub.add_argument("--choose", metavar="DIRECTORY", help="Chọn ảnh đĩa bằng danh sách số")
@@ -249,10 +281,12 @@ def main(argv=None):
             sub.add_argument("--start-lba", type=int, default=0)
             sub.add_argument("--end-lba", type=int)
         if command == "triage":
-            sub.add_argument("--deep", action="store_true", help="Quét toàn bộ các route signature/VBR/video; có thể mất nhiều giờ")
+            sub.add_argument("--deep", action="store_true", help="Quét chữ ký, VBR, video và thêm metadata khi boot chưa xác minh. Có thể mất nhiều giờ")
             sub.add_argument("--acquisition-manifest", help="sealed.json/received.json: verify image/map hashes and retain unreadable-region evidence")
         if command == "scan":
-            sub.add_argument("--kind", choices=["SIMD_MAGIC_CARVE", "SIMD_VBR_HUNT", "ISO_BMFF_BOX_SCAN", "FAT32_DELETED_SCAN"], default="SIMD_MAGIC_CARVE")
+            sub.add_argument("--kind", choices=[*DEEP_SCANS, METADATA_SCAN, "FAT32_DELETED_SCAN", "EXFAT_DELETED_SCAN", *sorted(ntfs_scans)], default="SIMD_MAGIC_CARVE")
+            sub.add_argument("--start-record", type=int, default=16, help="NTFS MFT scan only")
+            sub.add_argument("--max-records", type=int, default=4096, help="NTFS MFT scan only")
         if command in {"analyze-video", "analyze-file", "recover"}:
             sub.add_argument("--plan")
             sub.add_argument("--offset", type=int, default=0)
@@ -263,12 +297,28 @@ def main(argv=None):
             sub.add_argument("--partition-start-lba", type=int, required=command == "deleted-scan")
         if command in {"scan", "deleted-scan", "triage"}:
             sub.add_argument("--max-clusters", type=int, default=256)
-        if command in {"recover", "extract-tree"}:
+        if command == "recover" or command in exports:
             sub.add_argument("--output-dir", required=True)
+            maps = sub.add_mutually_exclusive_group()
+            maps.add_argument("--acquisition-manifest", help="Verify sealed.json/received.json and attach the matching rescue.map")
+            maps.add_argument("--acquisition-map", help="Unbound GNU ddrescue or native clone map at image byte offsets")
+        if command in {"recover", "analyze-video"}:
+            sub.add_argument("--require-video-samples", action="store_true", help="Require complete MP4/MOV sample byte coverage")
         if command == "recover":
             sub.add_argument("--filename", default="recovered_file.bin")
-        if command == "extract-tree":
+        if command in exports:
             sub.add_argument("--partition-start-lba", type=int, required=True)
+        if command == "recover-exfat":
+            sub.add_argument("--entry-id", required=True)
+            sub.add_argument("--filename")
+        if command == "recover-stream":
+            sub.add_argument("--deleted", action="store_true")
+            sub.add_argument("--efs-key-file", help="Regular file containing a raw 32-byte AES FEK")
+            sub.add_argument("--expected-sha256", help="Expected plaintext SHA-256, required for EFS")
+        if command in {"recover-ntfs", "recover-stream"}:
+            sub.add_argument("--record-number", type=int, required=True)
+            sub.add_argument("--sequence-number", type=int, required=True)
+            sub.add_argument("--filename")
         if command == "clone":
             sub.add_argument("--destination", required=True)
             sub.add_argument("--mapfile")
@@ -289,6 +339,12 @@ def main(argv=None):
         acquisition = acquisition_evidence(args.acquisition_manifest, source) if getattr(args, "acquisition_manifest", None) else None
         if acquisition and acquisition["sector_size"] not in (None, args.sector_size):
             raise ValueError("sector-size không khớp acquisition geometry")
+        map_params = {}
+        if acquisition and args.command != "triage":
+            map_params = {"acquisition_map": str(Path(args.acquisition_manifest).resolve().with_name("rescue.map")),
+                          "acquisition_map_sha256": acquisition["map_sha256"]}
+        elif getattr(args, "acquisition_map", None):
+            map_params = {"acquisition_map": str(Path(args.acquisition_map).absolute())}
         if args.command == "triage" and not Path(args.binary).is_file():
             from disk_header_inspector import inspect_disk_headers
             from mcp_server_engine import compact
@@ -304,7 +360,7 @@ def main(argv=None):
                     stream.write(rendered)
             print(rendered, end="")
             return 2
-        client = Client(args.binary)
+        client = Client(args.binary, fek=getattr(args, "efs_key_file", None))
         try:
             opened = client.call("open_recovery_session", {"target_path": str(source), "sector_size": args.sector_size})
             sid = opened["session_id"]
@@ -319,11 +375,26 @@ def main(argv=None):
                     except RuntimeError as error:
                         report["case1_partition_boot"] = {"status": "FAILED", "error": str(error)}
                     report["analysis_failures"] = int(report["case1_partition_boot"].get("status") == "FAILED")
-                kinds = [args.kind] if args.command == "scan" else (["SIMD_MAGIC_CARVE", "SIMD_VBR_HUNT", "ISO_BMFF_BOX_SCAN"] if args.deep else [])
+                kinds = []
+                if args.command == "scan":
+                    kinds.append(args.kind)
+                elif args.deep:
+                    kinds.extend(DEEP_SCANS)
+                    if any(route["action"] == METADATA_SCAN for route in report["diagnosis"]["routes"]):
+                        kinds.append(METADATA_SCAN)
                 report["scans"] = []
                 requests = []
                 for kind in kinds:
-                    if kind == "FAT32_DELETED_SCAN":
+                    if kind in ntfs_scans:
+                        if args.partition_start_lba is None or args.start_lba or args.end_lba is not None:
+                            raise ValueError(f"{kind} cần --partition-start-lba và dùng phạm vi record thay cho LBA")
+                        params = {"partition_start_lba": args.partition_start_lba, "start_record": args.start_record,
+                                  "max_records": args.max_records}
+                    elif kind == "EXFAT_DELETED_SCAN":
+                        if args.partition_start_lba is None or args.start_lba or args.end_lba is not None:
+                            raise ValueError("EXFAT_DELETED_SCAN cần --partition-start-lba, không nhận dải LBA")
+                        params = {"partition_start_lba": args.partition_start_lba}
+                    elif kind == "FAT32_DELETED_SCAN":
                         if args.partition_start_lba is None:
                             raise ValueError("FAT32_DELETED_SCAN cần --partition-start-lba đã xác minh")
                         params = {"partition_start_lba": args.partition_start_lba, "max_clusters": args.max_clusters}
@@ -342,9 +413,14 @@ def main(argv=None):
                         job = client.call("start_async_disk_job", {"session_id": sid, "job_type": kind, "params": params})
                         print(f"{kind}: {job['job_id']}", file=sys.stderr)
                         result = client.wait(job["job_id"], args.job_timeout)
-                        report["scans"].append({"kind": kind, "params": params, "status": "COMPLETED", "job_id": job["job_id"], "result": result,
-                            "first_page": client.call("read_scan_hits", {"session_id": sid, "job_id": job["job_id"], "limit": 100}),
-                            "all_hits_file": str(Path(opened["session_dir"]) / (job["job_id"] + "_hits.jsonl"))})
+                        job_id = job["job_id"]
+                        session_dir = Path(opened["session_dir"])
+                        scan = {"kind": kind, "params": params, "status": "COMPLETED", "job_id": job_id, "result": result,
+                                "first_page": client.call("read_scan_hits", {"session_id": sid, "job_id": job_id, "limit": 100}),
+                                "all_hits_file": str(session_dir / f"{job_id}_hits.jsonl")}
+                        if kind == METADATA_SCAN:
+                            scan["evidence_file"] = str(session_dir / f"{job_id}_evidence.json")
+                        report["scans"].append(scan)
                     except (RuntimeError, TimeoutError) as error:
                         failures += 1
                         report["scans"].append({"kind": kind, "params": params, "status": "FAILED", "error": str(error)})
@@ -360,10 +436,18 @@ def main(argv=None):
                 report = {"job_id": job["job_id"], "session": opened, "result": client.wait(job["job_id"], args.job_timeout),
                     "first_page": client.call("read_scan_hits", {"session_id": sid, "job_id": job["job_id"], "limit": 100}),
                     "all_hits_file": str(Path(opened["session_dir"]) / (job["job_id"] + "_hits.jsonl"))}
-            elif args.command == "extract-tree":
-                job = client.call("extract_recovered_data", {"session_id": sid, "mode": "TSK_TREE_EXTRACT",
+            elif args.command in exports:
+                params = {"partition_start_lba": args.partition_start_lba, **map_params}
+                mode = exports[args.command]
+                if args.command == "recover-exfat":
+                    params.update(entry_id=args.entry_id, filename=args.filename)
+                if args.command in {"recover-ntfs", "recover-stream"}:
+                    params.update(record_number=args.record_number, sequence_number=args.sequence_number, filename=args.filename)
+                if args.command == "recover-stream":
+                    params.update(deleted=args.deleted, expected_sha256=args.expected_sha256)
+                job = client.call("extract_recovered_data", {"session_id": sid, "mode": mode,
                     "output_dir": str(Path(args.output_dir).resolve()),
-                    "params": {"partition_start_lba": args.partition_start_lba}})
+                    "params": params})
                 report = client.wait(job["job_id"], args.job_timeout)
             elif args.command == "clone":
                 params = {"destination_image": str(Path(args.destination).resolve())}
@@ -380,10 +464,13 @@ def main(argv=None):
                     report = client.call("analyze_file_candidate" if args.command == "analyze-file" else "analyze_video_candidate", params)
                 else:
                     job = client.call("extract_recovered_data", {"session_id": sid, "mode": "CARVE_BY_BYTE_RANGES",
-                        "output_dir": str(Path(args.output_dir).resolve()), "params": {"ranges": plan["ranges"], "filename": args.filename}})
+                        "output_dir": str(Path(args.output_dir).resolve()), "params": {"ranges": plan["ranges"], "filename": args.filename,
+                        "require_video_samples": args.require_video_samples, **map_params}})
                     report = client.wait(job["job_id"], args.job_timeout)
         finally:
             client.close()
+        if map_params:
+            report["acquisition"]["image_and_map_hashes_verified"] = bool(acquisition)
     rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if getattr(args, "report", None):
         with Path(args.report).open("x", encoding="utf-8") as stream:
@@ -394,6 +481,10 @@ def main(argv=None):
     if args.command in {"triage", "scan"} and (report.get("scan_failures", 0) or report.get("analysis_failures", 0)):
         return 2
     if args.command in {"analyze-video", "analyze-file"} and report["report"]["classification"] != "STRUCTURE_CONSISTENT":
+        return 2
+    if args.command == "analyze-video" and args.require_video_samples and not report["report"].get("sample_extents_verified"):
+        return 2
+    if report.get("status") == "partial":
         return 2
     return 0
 

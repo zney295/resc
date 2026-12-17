@@ -117,6 +117,7 @@ khả năng hiện có với những thuật toán mới được đề xuất, 
 [case 2](research/case-2-deleted-metadata.md) và
 [case 3](research/case-3-fragments-content.md) để xem nguồn, suy luận và phạm vi
 triển khai của từng agent. [Hướng dẫn thao tác](recovery-guide.vi.md) mô tả cài đặt,
-chọn nguồn/đích và xác minh. Những khả năng như RAID, giải mã không có khóa, NTFS
-undelete, exFAT/EXT4 recovery, tái tạo moov mất hoàn toàn và tự suy ra mọi thứ tự
-mảnh vẫn cần engine hoặc bằng chứng khác.
+chọn nguồn/đích, quét NTFS đã xóa và xuất cây exFAT. Xem thêm
+[phạm vi kiểm thử mới](research/advanced-recovery.vi.md) cho USN, EXT4, exFAT
+đã xóa, EFS và tái tạo video. RAID, giải mã thiếu khóa và suy luận thứ tự
+mảnh không có bằng chứng vẫn nằm ngoài phạm vi.

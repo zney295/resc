@@ -42,7 +42,7 @@ stdio. Read [implemented capabilities](docs/engine-capabilities.md), the
 | analyze_partition_recovery | session_id, optional partition_start_lba; backup evidence and overlay proposals |
 | analyze_file_candidate | session_id, ordered ranges, optional AUTO/JPEG/PNG/MP4/MOV format |
 | analyze_video_candidate | session_id, ordered ranges [{source_byte_offset,length_bytes}] |
-| scan_filesystem_journals | Explicitly NotImplemented |
+| scan_filesystem_journals | session_id, partition_start_lba, optional start_record/max_records. Starts NTFS_USN_SCAN |
 | start_async_disk_job | session_id, job_type, params; see live schema |
 | poll_async_job | job_id, optional cancel/cursor/limit |
 | read_scan_hits | session_id, job_id, cursor, limit; use returned next_cursor |
@@ -54,10 +54,16 @@ stdio. Read [implemented capabilities](docs/engine-capabilities.md), the
 | disk_rollback_patches | Legacy default-session alias |
 
 Jobs: SIMD_MAGIC_CARVE, SIMD_VBR_HUNT, ISO_BMFF_BOX_SCAN, METADATA_WITHOUT_VBR, FRAGMENT_PREFILTER,
-DD_RESCUE_CLONE, FAT32_DELETED_SCAN. The deleted-entry job requires
+DD_RESCUE_CLONE, FAT32_DELETED_SCAN, NTFS_DELETED_SCAN, NTFS_USN_SCAN,
+NTFS_STREAM_SCAN and EXFAT_DELETED_SCAN. The FAT32 job requires
 partition_start_lba and optional max_clusters (1..4096), scans root SFN entries
 only, and emits candidate extents only under conservative allocation checks.
-Extraction modes: TSK_TREE_EXTRACT (native allocated NTFS/FAT),
+NTFS_DELETED_SCAN takes partition_start_lba and optional start_record/max_records.
+Use next_record for another scan and next_cursor for another hit page.
+Extraction modes: TSK_TREE_EXTRACT (native allocated NTFS/FAT/exFAT/clean EXT4),
+EXFAT_DELETED_EXTRACT (entry_id and partition_start_lba), NTFS_STREAM_EXTRACT
+(record_number, sequence_number, partition_start_lba, explicit deleted flag for deleted files),
+NTFS_DELETED_EXTRACT (record_number, sequence_number and partition_start_lba),
 CARVE_BY_LBA_RANGES, CARVE_BY_BYTE_RANGES. All LBA values use the session's sector
 size; byte ranges use bytes and are ordered as the output file.
 
@@ -68,9 +74,14 @@ filesystem extents when intact. Treat scan hits and fragment scores as candidate
 Video structure consistency is not decoding, correct fragment content or full
 sample-table validation. Verify exported MP4/MOV using FFmpeg when available.
 FAT32 root deleted short entries have limited evidence-led scanning; single-cluster
-FAT-free candidates remain content-unverified. NTFS deleted records/journals,
-exFAT/EXT4 tree extraction, encrypted volumes without keys, arbitrary fragment-order
-reconstruction and missing-moov regeneration are not implemented.
+FAT-free candidates remain content-unverified. Deleted NTFS recovery requires
+base records and usable bitmaps. Pass acquisition maps to extraction when
+available and report unresolved output bytes separately.
+USN v2/v3 hits describe events. No journal replay. Deleted exFAT requires
+intact entry sets in live directories and free allocation. EFS AES-256 requires
+an explicitly provided FEK and expected plaintext hash. Never put keys into RPC
+or reports. See docs/research/advanced-recovery.vi.md for EXT4 and video limits.
+No general fragment ordering, encrypted-volume unlocking or inference of missing bytes.
 A failed, skipped or unsupported operation is not successful recovery.
 
 The recovery skill router covers device/media, access, reader disagreement,
@@ -123,6 +134,8 @@ python tests/test_e2e_recovery.py
 python tests/test_recovery_workbench.py
 python tests/test_deleted_recovery.py
 python tests/test_three_cases.py
+python tests/test_recovery_upgrades.py
+python tests/test_advanced_recovery.py
 python tests/test_rescue.py
 python tests/test_evidence_audit.py
 python tests/test_recovery_skills.py

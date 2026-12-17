@@ -145,9 +145,67 @@ class RecoveryWorkbenchTests(unittest.TestCase):
         sid = self.client.open(source)
         report = self.client.call_tool("diagnose_recovery", {"session_id": sid})
         self.assertTrue(report["first_sector_zeroed"])
+        self.assertIn("METADATA_WITHOUT_VBR", [r["action"] for r in report["routes"]])
         result = subprocess.run([sys.executable, str(ROOT / "scripts/recovery.py"), "analyze-video", str(source), "--length", "512"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 2)
         self.assertNotEqual(json.loads(result.stdout)["report"]["classification"], "STRUCTURE_CONSISTENT")
+
+    def test_partition_bounds_and_mixed_volume_metadata_route(self):
+        from create_sample_images import create_mbr_partition_table, create_ntfs_vbr
+        image = bytearray(4096 * 512)
+        image[:512] = create_mbr_partition_table(2048, 1024)
+        # The NTFS volume fits the image, but would overflow its MBR partition.
+        image[2048 * 512:2049 * 512] = create_ntfs_vbr(2048, 4, 2)
+        source = self.root / "oversized.img"
+        source.write_bytes(image)
+        cli = [sys.executable, str(ROOT / "scripts/recovery.py"), "triage"]
+        result = subprocess.run(cli + [str(source)], capture_output=True, text=True, check=True)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["scans"], [])
+        self.assertEqual(report["case1_partition_boot"]["volumes"][0]["primary_classification"], "UNVERIFIED")
+        boot = next(v for v in report["diagnosis"]["volumes"] if v["start_lba"] == 2048)
+        self.assertEqual(boot["classification"], "VOLUME_EXCEEDS_PARTITION")
+        self.assertFalse(boot["boot_geometry_valid"])
+        actions = [route["action"] for route in report["diagnosis"]["routes"]]
+        self.assertNotIn("TSK_TREE_EXTRACT", actions)
+        self.assertIn("METADATA_WITHOUT_VBR", actions)
+
+        # A second, valid volume should still get a tree route alongside the scan.
+        image[462:478] = create_mbr_partition_table(3072, 1024)[446:462]
+        image[462] = 0
+        image[3072 * 512:3073 * 512] = create_ntfs_vbr(1024, 4, 2)
+        mixed = self.root / "mixed.img"
+        mixed.write_bytes(image)
+        result = subprocess.run(cli + [str(mixed), "--deep", "--start-lba", "4", "--end-lba", "12"],
+                                capture_output=True, text=True, check=True)
+        report = json.loads(result.stdout)
+        self.assertIn("TSK_TREE_EXTRACT", [r["action"] for r in report["diagnosis"]["routes"]])
+        metadata, = [s for s in report["scans"] if s["kind"] == "METADATA_WITHOUT_VBR"]
+        self.assertEqual(metadata["params"], {"start_lba": 4, "end_lba": 12})
+        self.assertEqual(metadata["result"]["sectors_scanned"], 8)
+        self.assertEqual(metadata["result"]["hits_count"], 0)
+        self.assertTrue(Path(metadata["evidence_file"]).is_file())
+        self.assertEqual(mixed.read_bytes(), image)
+
+    def test_native_tree_and_mount_honor_patched_partition_bounds(self):
+        from synthetic_filesystems import create_ntfs
+        source = self.root / "short-partition.img"
+        info = create_ntfs(source)
+        before = workbench.sha256(source)
+        sid = self.client.open(source)
+        # The fixture's resident file is 64 sectors from the volume start.
+        # Limit only the virtual MBR to 32 sectors, leaving the BPB and MFT intact.
+        patch = {"lba": 0, "offset": 446 + 12, "hex_data": struct.pack("<I", 32).hex()}
+        checked = self.client.call_tool("virtual_patch_and_verify", {
+            "session_id": sid, "partition_start_lba": info["start"], "patches": [patch]})
+        self.assertEqual(checked["mount_status"], "UNVERIFIED")
+        self.assertIn("exceeds enclosing partition bounds", checked["verification_errors"][0])
+        output = self.root / "bounded-tree"
+        self.client.error("extract_recovered_data", {
+            "session_id": sid, "mode": "TSK_TREE_EXTRACT", "output_dir": str(output),
+            "params": {"partition_start_lba": info["start"]}}, "exceeds enclosing partition bounds")
+        self.assertFalse(list(output.rglob("*")))
+        self.assertEqual(workbench.sha256(source), before)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Optional FFmpeg tools unavailable")
     def test_real_video_fragment_reconstruction_demux_and_full_decode(self):

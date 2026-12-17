@@ -237,20 +237,61 @@ def sha256(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def verify_artifact(manifest, artifact):
+def verify_scan_image(manifest, path):
+    """Hash only the declared scan window. The supplied file must match the overlay view."""
+    sector = manifest["sector_size"]
+    offset = manifest["start_lba"] * sector
+    length = manifest["sectors_scanned"] * sector
+    with Image(path) as image:
+        window(image.size, offset, length, None)
+        image.stream.seek(offset)
+        digest = hashlib.sha256()
+        remaining = length
+        while remaining:
+            count = min(remaining, 1024 * 1024)
+            block = image.stream.read(count)
+            require(len(block) == count, "Short read in scan image")
+            digest.update(block)
+            remaining -= count
+        require(image.unchanged(), "Scan image changed during verification")
+        require(digest.hexdigest() == manifest["scanned_overlay_sha256"],
+                "Scan image range SHA-256 differs from scanned overlay")
+        return {"offset_bytes": offset, "length_bytes": length,
+                "whole_image_read": offset == 0 and length == image.size,
+                "verified_sha256": digest.hexdigest()}
+
+
+def verify_artifact(manifest, artifact, *, scan_image=None):
     with Image(artifact, buffering=1024 * 1024) as source:
         result = verify_open_artifact(manifest, source)
+        if scan_image is not None:
+            require(result["kind"] == "metadata_scan", "--scan-image requires a metadata scan manifest")
+            result["scan_image"] = verify_scan_image(manifest, scan_image)
         require(source.unchanged(), "Evidence artifact changed during verification")
         return result
 
 
 def verify_open_artifact(manifest, source):
-    require(manifest.get("version") == 1, "Unsupported evidence version")
+    derived = "derived_ranges" in manifest
+    require(manifest.get("version") == (2 if derived else 1), "Unsupported evidence version")
+    if manifest.get("kind") == "rebuilt_movie":
+        at, length = manifest["mdat_payload_offset"], manifest["mdat_payload_bytes"]
+        require(not derived and integer(at) and integer(length) and length > 0
+                and integer(manifest["source_size_bytes"]) and at+length <= manifest["source_size_bytes"]
+                and sha256(manifest["source_sha256"]) and manifest["size_bytes"] == source.size
+                and (manifest["reference_sha256"] is None or sha256(manifest["reference_sha256"]))
+                and manifest["content_verified"] is False and manifest["original_timing_verified"] is False,
+                "Invalid rebuilt movie evidence")
+        digest = hashlib.file_digest(source.stream, "sha256").hexdigest()
+        require(digest == manifest["sha256_hash"], "Rebuilt movie SHA-256 differs")
+        return {"status": "AUDITED", "kind": "rebuilt_movie", "verified_sha256": digest,
+                "content_verified": False, "original_timing_verified": False}
     sector = manifest["sector_size"]
-    require(sector in (512, 4096), "Invalid sector size")
+    require(integer(sector) and sector in (512, 4096), "Invalid sector size")
     if manifest.get("kind") == "metadata_scan":
+        require(not derived, "Unexpected transformed metadata")
         start, end = manifest["start_lba"], manifest["end_lba"]
-        require(integer(start) and integer(end) and start < end
+        require(integer(start) and integer(end) and start < end and integer(manifest["sectors_scanned"])
                 and manifest["sectors_scanned"] == end - start, "Invalid scan coverage")
         require(sha256(manifest["scanned_overlay_sha256"]), "Invalid overlay digest")
         count = 0
@@ -269,11 +310,41 @@ def verify_open_artifact(manifest, source):
         require(count == manifest["hits_count"] and dict(counts) == manifest["counts_by_type"],
                 "Hit counts differ")
         require(digest.hexdigest() == manifest["hits_sha256"], "Hit spool SHA-256 differs")
-        return {"status": "AUDITED", "kind": "metadata_scan", "hits_count": count,
+        return {"status": "AUDITED", "kind": "metadata_scan", "hits_count": count, "scan_image": None,
                 "evidence_id": manifest["evidence_id"], "verified_sha256": digest.hexdigest()}
     size = manifest["size_bytes"]
     require(integer(size) and sha256(manifest["sha256_hash"]), "Invalid extraction size or digest")
     cursor = 0
+    if derived:
+        require(not manifest["source_lba_ranges"] and "logical_zero_tail" not in manifest
+                and size == source.size and isinstance(manifest["derived_ranges"], list),
+                "Mixed or invalid derived provenance")
+        for part in manifest["derived_ranges"]:
+            kind, count = part["kind"], part["length_bytes"]
+            require(kind in ("ZERO", "COPY", "LZNT1", "EFS_AES256") and integer(count)
+                    and 0 < count <= size - cursor and part["output_byte_offset"] == cursor,
+                    "Invalid transformed range")
+            total = 0
+            for r in part["inputs"]:
+                start, length = r["source_byte_offset"], r["length_bytes"]
+                require(integer(start) and integer(length) and length > 0 and r["output_byte_offset"] == total
+                        and r["start_lba"] == start // sector
+                        and r["end_lba_exclusive"] == (start + length + sector - 1) // sector,
+                        "Invalid transformed input")
+                total += length
+            require((kind == "ZERO" and not total) or (kind == "COPY" and total >= count)
+                    or (kind == "LZNT1" and 0 < total <= 65536 and count <= 65536)
+                    or (kind == "EFS_AES256" and total == (count + 511) // 512 * 512),
+                    "Invalid transformed length")
+            if kind == "ZERO":
+                source.stream.seek(cursor)
+                remaining = count
+                while remaining:
+                    data = source.stream.read(min(1024 * 1024, remaining))
+                    require(data and not any(data), "Nonzero byte in sparse range")
+                    remaining -= len(data)
+            cursor += count
+        source.stream.seek(0)
     for extent in manifest["source_lba_ranges"]:
         start, length = extent["source_byte_offset"], extent["length_bytes"]
         require(integer(start) and integer(length) and length > 0
@@ -282,10 +353,43 @@ def verify_open_artifact(manifest, source):
                 and extent["end_lba_exclusive"] == (start + length + sector - 1) // sector,
                 "Invalid provenance extent")
         cursor += length
+    if "logical_zero_tail" in manifest:
+        tail = manifest["logical_zero_tail"]
+        evidence = manifest["filesystem_evidence"]
+        require(evidence["filesystem"] == "exFAT" and evidence["valid_data_length"] == cursor
+                and tail["output_byte_offset"] == cursor and integer(tail["length_bytes"])
+                and 0 < tail["length_bytes"] == size - cursor and size == source.size,
+                "Invalid exFAT logical zero tail")
+        source.stream.seek(cursor)
+        while cursor < size:
+            data = source.stream.read(min(1024 * 1024, size - cursor))
+            require(data and data.count(0) == len(data), "Nonzero bytes beyond exFAT ValidDataLength")
+            cursor += len(data)
+        source.stream.seek(0)
     require(cursor == size == source.size, "Extraction size or provenance coverage differs")
+    coverage = manifest.get("acquisition")
+    if coverage is not None:
+        require(sha256(coverage["map_sha256"]), "Invalid acquisition map hash")
+        ranges = iter(manifest["source_lba_ranges"])
+        extent = next(ranges, None)
+        unresolved = last = 0
+        for gap in coverage["unresolved_ranges"]:
+            at, count = gap["output_byte_offset"], gap["length_bytes"]
+            require(integer(at) and integer(count) and count and at >= last
+                    and gap["map_status"] in ("?", "*", "/", "-"), "Invalid map intersection")
+            while extent and at >= extent["output_byte_offset"] + extent["length_bytes"]:
+                extent = next(ranges, None)
+            require(extent and at + count <= extent["output_byte_offset"] + extent["length_bytes"]
+                    and gap["source_byte_offset"] == extent["source_byte_offset"] + at - extent["output_byte_offset"],
+                    "Map intersection outside source extent")
+            unresolved += count
+            last = at + count
+        require(unresolved == coverage["unresolved_bytes"] and
+                coverage["status"] == ("PARTIAL" if unresolved else "MAPPED_READ"), "Invalid map summary")
     digest = hashlib.file_digest(source.stream, "sha256").hexdigest()
     require(digest == manifest["sha256_hash"], "Extraction SHA-256 differs")
-    return {"status": "AUDITED", "kind": "extraction", "size_bytes": size, "verified_sha256": digest}
+    return {"status": "AUDITED", "kind": "extraction", "size_bytes": size, "verified_sha256": digest,
+            "reported_unresolved_bytes": coverage["unresolved_bytes"] if coverage else None}
 
 
 def exit_code(report):
@@ -318,9 +422,10 @@ def main(argv=None):
         p.add_argument('--chunk-size', type=int, default=1024 * 1024)
         p.add_argument('--run-limit', type=int, default=64)
         p.add_argument('--report', required=True, help='New JSON file; never overwritten')
-    verifier = commands.add_parser('verify-artifact', help='Verify an extraction or metadata scan manifest')
+    verifier = commands.add_parser('verify-artifact', help='Verify an extraction, rebuilt movie or metadata scan manifest')
     verifier.add_argument('manifest', type=Path)
     verifier.add_argument('artifact', type=Path, help='Extracted file or metadata hit spool')
+    verifier.add_argument('--scan-image', type=Path, help='Also compare the scanned overlay SHA-256 with this image over the recorded LBA range')
     args = vars(parser.parse_args(argv))
     command = args.pop('command')
     if command == 'verify-artifact':
@@ -330,7 +435,7 @@ def main(argv=None):
             require(len(encoded) == manifest_file.size and manifest_file.unchanged(),
                     'Manifest changed during verification')
         try:
-            print(json.dumps(verify_artifact(json.loads(encoded), args['artifact'])))
+            print(json.dumps(verify_artifact(json.loads(encoded), args['artifact'], scan_image=args['scan_image'])))
         except (AttributeError, KeyError, TypeError) as error:
             raise ValueError(f'Invalid evidence manifest or hit row: {error}') from error
         return 0

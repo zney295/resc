@@ -18,6 +18,16 @@ pub struct Layout {
     pub anomalies: Vec<String>,
 }
 
+impl Layout {
+    /// An explicit orphan VBR may have no corresponding partition table entry.
+    pub fn partition_sectors(&self, start_lba: u64) -> Option<u64> {
+        self.partitions
+            .iter()
+            .find(|p| p.start_lba == start_lba)
+            .map(|p| p.sector_count)
+    }
+}
+
 pub fn read_layout<R: RawStorageReader>(
     disk: &mut VirtualDiskOverlay<R>,
     sector_size: u32,

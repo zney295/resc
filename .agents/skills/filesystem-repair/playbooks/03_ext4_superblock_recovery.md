@@ -1,8 +1,8 @@
 # Ext4: nhận diện và chuyển engine phù hợp
 
-Native resc chưa có Ext4 superblock recovery, journal/extent-tree reconstruction
-hoặc root inode extraction. Không dùng virtual_patch_and_verify NTFS/FAT SUCCESS
-để tuyên bố Ext4 mount được.
+Native resc hỗ trợ `TSK_TREE_EXTRACT` trên EXT4 sạch có extent, checksum
+metadata và thư mục tuyến tính. Không phát lại journal hoặc sửa superblock.
+Không dùng virtual_patch_and_verify NTFS/FAT SUCCESS để tuyên bố EXT4 mount được.
 
 Primary superblock thường ở byte offset 1024 từ đầu filesystem; signature là
 bằng chứng nhận dạng, không đủ xác định healthy volume. Backup placement phụ thuộc

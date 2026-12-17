@@ -41,19 +41,44 @@ pub async fn triage(session: Arc<RecoverySession>) -> Result<Value> {
         let mut volumes = Vec::new();
         let mut sector = vec![0; session.sector_size as usize];
         let mut first_zero = false;
+        let mut unrecognized_partition = false;
         for lba in locations {
             disk.read_sectors(lba, 1, &mut sector)?;
             if lba == 0 { first_zero = sector.iter().all(|b| *b == 0); }
             let ntfs = analyze_ntfs_vbr(&sector);
             let fat = analyze_fat32(&sector);
-            let ntfs_geometry = ntfs.valid && ntfs.bytes_per_sector as u32 == session.sector_size
-                && ntfs.total_sectors <= session.total_sectors - lba;
-            let fat_geometry = fat.valid && fat.bytes_per_sector as u32 == session.sector_size
-                && fat.total_sectors as u64 <= session.total_sectors - lba;
-            let (kind, valid) = if ntfs_geometry { ("NTFS", true) } else if fat_geometry { ("FAT32", true) }
-                else if sector.get(3..11) == Some(b"EXFAT   ".as_slice()) { ("exFAT_UNSUPPORTED", false) }
-                else if sector.get(3..11) == Some(b"-FVE-FS-".as_slice()) { ("BITLOCKER_SIGNATURE", false) }
-                else { ("UNKNOWN_OR_DAMAGED", false) };
+            let partition = layout.partition_sectors(lba);
+            let available = partition.unwrap_or(session.total_sectors - lba);
+            let geometry = if ntfs.valid && ntfs.bytes_per_sector as u32 == session.sector_size {
+                Some(("NTFS", ntfs.total_sectors))
+            } else if fat.valid && fat.bytes_per_sector as u32 == session.sector_size {
+                Some(("FAT32", u64::from(fat.total_sectors)))
+            } else {
+                None
+            };
+            let (kind, valid) = match geometry {
+                Some((fs, size)) if size <= available => (fs, true),
+                Some(_) if partition.is_some() => ("VOLUME_EXCEEDS_PARTITION", false),
+                Some(_) => ("VOLUME_EXCEEDS_IMAGE", false),
+                None if crate::exfat::probe(&mut *disk,lba,available,&sector)? => {
+                    match crate::exfat::boot(&mut *disk,lba,available) {
+                        Ok(_) => ("exFAT",true),
+                        Err(e) if e.is::<std::io::Error>()=>return Err(e),
+                        Err(_)=>("exFAT_BOOT_UNVERIFIED",false)
+                    }
+                }
+                None if sector.get(3..11) == Some(b"-FVE-FS-".as_slice()) => ("BITLOCKER_SIGNATURE", false),
+                None if crate::ext4::detected(&mut *disk,lba,&layout)? => {
+                    match crate::ext4::superblock(&mut *disk,lba,&layout) {
+                        Ok(()) => ("EXT4",true),
+                        Err(e) if e.is::<std::io::Error>()=>return Err(e),
+                        Err(_)=>("EXT_SUPERBLOCK_UNVERIFIED",false)
+                    }
+                }
+                None => ("UNKNOWN_OR_DAMAGED", false),
+            };
+            // LBA 0 and 2048 can be probes outside any declared partition.
+            unrecognized_partition |= partition.is_some() && !valid;
             volumes.push(json!({"start_lba":lba,"classification":kind,"boot_geometry_valid":valid,"entropy_bits_per_byte":calculate_shannon_entropy(&sector)}));
         }
         let has_volume = volumes.iter().any(|v| v["boot_geometry_valid"] == true);
@@ -61,14 +86,19 @@ pub async fn triage(session: Arc<RecoverySession>) -> Result<Value> {
             else if layout.mbr_valid && !layout.mbr.is_gpt_protective && !layout.partitions.is_empty() { "MBR" }
             else { "UNVERIFIED_OR_ABSENT" };
         let mut routes = vec![json!({"action":"SIMD_MAGIC_CARVE","reason":"Discover candidate file headers across all supported signatures; lengths and recovery are unverified"}), json!({"action":"ISO_BMFF_BOX_SCAN","reason":"Locate MP4/MOV ftyp/moov/mdat/moof candidates, including metadata separated from media"})];
-        if has_volume { routes.insert(0, json!({"action":"TSK_TREE_EXTRACT","reason":"Try native allocated NTFS/FAT file extents first; filesystem metadata is stronger evidence than guessed fragment adjacency"})); }
+        if has_volume { routes.insert(0, json!({"action":"TSK_TREE_EXTRACT","reason":"Try allocated NTFS/FAT/exFAT/EXT4 extents first"})); }
         if partition_scheme == "UNVERIFIED_OR_ABSENT" || !has_volume { routes.push(json!({"action":"SIMD_VBR_HUNT","reason":"Search orphaned boot records; missing partition metadata does not prove files were erased"})); }
+        if !has_volume || unrecognized_partition {
+            routes.push(json!({"action":"METADATA_WITHOUT_VBR","reason":"Look for FAT32 directories, exFAT entry sets and NTFS INDX records without relying on a boot sector. Contents remain unverified."}));
+        }
         let cases = json!([
             {"id":"PARTITION_BOOT","evidence":if partition_scheme=="UNVERIFIED_OR_ABSENT" {"PARTITION_METADATA_UNVERIFIED"} else {"PARTITION_METADATA_RECOGNIZED"},"next_tool":"analyze_partition_recovery"},
-            {"id":"DELETED_METADATA","evidence":"DELETED_RECORDS_NOT_SCANNED","next_job":"FAT32_DELETED_SCAN","scope":"FAT32 root deleted SFN only; NTFS undelete unsupported"},
+            {"id":"DELETED_METADATA","evidence":"DELETED_RECORDS_NOT_SCANNED","next_job":volumes.iter().find_map(|v|match v["classification"].as_str()? {
+                "NTFS"=>Some("NTFS_DELETED_SCAN"),"exFAT"=>Some("EXFAT_DELETED_SCAN"),"FAT32"=>Some("FAT32_DELETED_SCAN"),_=>None}),
+                "scope":"Confirm the target volume first. NTFS MFT, exFAT entries or FAT32 root SFN."},
             {"id":"FRAGMENTS_CONTENT","evidence":"CONTENT_NOT_YET_VALIDATED","next_tool":"analyze_file_candidate","scope":"JPEG/PNG structure and MP4/MOV boxes; caller supplies fragment order"}
         ]);
-        Ok(json!({"cases":cases,"session_id":session.session_id,"read_only":true,"sector_size":session.sector_size,"partition_scheme":partition_scheme,"first_sector_zeroed":first_zero,"volumes":volumes,"partitions_truncated":layout.partitions.len()>8,"routes":routes,"limitations":["Sampled boot locations only; not a full filesystem or hardware diagnosis","Entropy does not prove encryption, overwrite, TRIM or recoverability","NTFS deleted records/journals, RAID/LVM, encrypted volumes, exFAT/EXT4 recovery and unknown fragment ordering require other engines or evidence","No repair patches or extraction were performed"]}))
+        Ok(json!({"cases":cases,"session_id":session.session_id,"read_only":true,"sector_size":session.sector_size,"partition_scheme":partition_scheme,"first_sector_zeroed":first_zero,"volumes":volumes,"partitions_truncated":layout.partitions.len()>8,"routes":routes,"limitations":["Sampled locations only. Root and file contents remain unverified.","Entropy does not prove encryption, overwrite, TRIM or recoverability","USN events are historical. No journal replay, RAID assembly or volume decryption.","No repair patches or extraction were performed"]}))
     }).await?
 }
 

@@ -65,6 +65,7 @@ impl ReadTrace {
 pub type SharedTrace = Arc<Mutex<ReadTrace>>;
 #[derive(Clone)]
 pub struct AuditContext {
+    pub acquisition: Option<Arc<crate::acquisition::Map>>,
     pub source: String,
     pub sector_size: usize,
     pub patches: Vec<PatchAudit>,
@@ -76,6 +77,7 @@ impl AuditContext {
         source: &str,
     ) -> Self {
         Self {
+            acquisition: None,
             source: source.into(),
             sector_size: disk.sector_size(),
             patches: disk.audit_patches(),
@@ -117,14 +119,69 @@ impl AuditedOutput {
         self.context.bad_sectors.sort_unstable();
         self.context.bad_sectors.dedup();
     }
-    pub fn finish(mut self, ranges: Vec<SourceRange>) -> Result<serde_json::Value> {
+    pub fn finish(self, ranges: Vec<SourceRange>) -> Result<serde_json::Value> {
+        self.finish_stream(ranges, 0, None)
+    }
+    pub fn finish_stream(
+        self,
+        ranges: Vec<SourceRange>,
+        zero_tail: u64,
+        evidence: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
         ensure!(
             ranges
                 .iter()
                 .try_fold(0u64, |n, r| n.checked_add(r.length_bytes))
+                .and_then(|n| n.checked_add(zero_tail))
                 == Some(self.size),
             "NotImplemented: exact provenance unavailable for this file's stream layout"
         );
+        self.commit(ranges, zero_tail, evidence, None)
+    }
+    pub fn verify_hash(&self, expected: &str) -> Result<()> {
+        ensure!(
+            format!("{:x}", self.hash.clone().finalize()) == expected,
+            "Plaintext SHA-256 mismatch"
+        );
+        Ok(())
+    }
+    pub fn finish_derived(
+        self,
+        parts: Vec<DerivedRange>,
+        evidence: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let mut cursor = 0;
+        for p in &parts {
+            ensure!(
+                p.output_byte_offset == cursor && p.length_bytes > 0,
+                "Invalid transformed output range"
+            );
+            cursor += p.length_bytes;
+            for r in &p.inputs {
+                if let Some(map) = &self.context.acquisition {
+                    map.require_metadata(r.source_byte_offset, r.length_bytes)?;
+                }
+                ensure!(
+                    !self.context.bad_sectors.iter().any(
+                        |(l, n)| *l < r.end_lba_exclusive && l.saturating_add(*n) > r.start_lba
+                    ),
+                    "Unreadable transformed stream input"
+                );
+            }
+        }
+        ensure!(
+            cursor == self.size,
+            "Incomplete transformed output provenance"
+        );
+        self.commit(Vec::new(), 0, Some(evidence), Some(parts))
+    }
+    fn commit(
+        mut self,
+        ranges: Vec<SourceRange>,
+        zero_tail: u64,
+        evidence: Option<serde_json::Value>,
+        derived: Option<Vec<DerivedRange>>,
+    ) -> Result<serde_json::Value> {
         let sha = format!("{:x}", self.hash.finalize());
         let bad = self
             .context
@@ -137,7 +194,21 @@ impl AuditedOutput {
             })
             .copied()
             .collect::<Vec<_>>();
-        let manifest = serde_json::json!({"version":1,"source_image":self.context.source,"output_file":self.data.final_path(),"size_bytes":self.size,"sha256_hash":sha,"sector_size":self.context.sector_size,"source_lba_ranges":ranges,"applied_ram_patches":self.context.patches,"unreadable_bad_sectors_in_range":bad});
+        let mut manifest = serde_json::json!({"version":1,"source_image":self.context.source,"output_file":self.data.final_path(),"size_bytes":self.size,"sha256_hash":sha,"sector_size":self.context.sector_size,"source_lba_ranges":ranges,"applied_ram_patches":self.context.patches,"unreadable_bad_sectors_in_range":bad});
+        if let Some(map) = &self.context.acquisition {
+            manifest["acquisition"] = map.coverage(&ranges)?;
+        }
+        if let Some(details) = evidence {
+            manifest["filesystem_evidence"] = details;
+        }
+        if let Some(parts) = derived {
+            manifest["version"] = serde_json::json!(2);
+            manifest["derived_ranges"] = serde_json::to_value(parts)?;
+        }
+        if zero_tail != 0 {
+            manifest["logical_zero_tail"] = serde_json::json!({"output_byte_offset":self.size-zero_tail,
+                "length_bytes":zero_tail,"reason":"exFAT beyond ValidDataLength"});
+        }
         serde_json::to_writer_pretty(self.manifest.file()?, &manifest)
             .context("Cannot write forensic manifest")?;
         let (path, sidecar) = crate::safe_output::commit_pair(self.data, self.manifest)?;
@@ -145,4 +216,13 @@ impl AuditedOutput {
             serde_json::json!({"output_path":path,"manifest_path":sidecar,"sha256_hash":sha,"size_bytes":self.size}),
         )
     }
+}
+
+/// Logical output ranges whose physical input is not necessarily one-to-one.
+#[derive(Serialize)]
+pub struct DerivedRange {
+    pub kind: &'static str,
+    pub output_byte_offset: u64,
+    pub length_bytes: u64,
+    pub inputs: Vec<SourceRange>,
 }

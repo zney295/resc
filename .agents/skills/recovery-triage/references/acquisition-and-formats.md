@@ -45,20 +45,24 @@ Cancelled/Failed. Trình tự:
 
 ## Metadata/format routes
 
-- **NTFS/FAT allocated:** native tree dùng filesystem extents; format nội dung
+- **NTFS/FAT/exFAT allocated:** native tree dùng filesystem extents; format nội dung
   không giới hạn ở ảnh/video. Quotas và attributes unsupported vẫn áp dụng.
 - **Deleted/format:** ghi quick/full format, lệnh/OS, overwrite/SSD discard context
   nếu biết. Không dùng quick/full như kết luận bytes còn/mất; đừng tái format để thử.
-  FAT32 root SFN scan hẹp; NTFS deleted/journal native chưa triển khai.
+  FAT32 root SFN scan hẹp. NTFS đã xóa có quét bản ghi MFT và kiểm tra cấp phát,
+  USN v2/v3 cung cấp lịch sử. Khi xuất, thêm `--acquisition-manifest` nếu có ảnh đã seal.
 - **JPEG/PNG:** marker/chunk CRC là structure, không pixel identity. Giữ ranh giới
   terminator và cạnh tranh candidate. Không tự tạo header rồi gắn nhãn original.
 - **MP4/MOV:** box scan → candidate plan → bounded validator → export → FFmpeg;
-  missing moov, unknown fragment order, full sample map/fMP4 cần thêm engine.
+  kiểm `sample_extents_verified`. `video_rebuild.py` thử thứ tự có giới hạn
+  hoặc tạo moov cho một mdat chỉ chứa hình AVC/MJPEG. fMP4 cần demuxer.
 - **PDF/ZIP/OOXML/SQLite:** scanner có thể thấy header; native salvage/validator
   chuyên sâu chưa có. SQLite phải giữ WAL/SHM liên quan; thao tác engine ngoài
   trên bản sao, tránh mở/migrate database nguồn. ZIP cần CRC/member evidence;
   file Office có ZIP header chưa đủ xác nhận tài liệu nguyên vẹn.
-- **exFAT/Ext4/APFS/RAID:** engine phù hợp trên bản sao; không ép NTFS/FAT parser,
+- **exFAT đã xóa và EXT4:** dùng `EXFAT_DELETED_SCAN` hoặc `TSK_TREE_EXTRACT`
+  cho EXT4 sạch có extent, checksum metadata và thư mục tuyến tính.
+- **APFS/RAID:** engine phù hợp trên bản sao; không ép NTFS/FAT parser,
   không copy backup superblock/RAID members theo offset cố định. Ngoài native.
 - **BitLocker/FileVault/LUKS:** giữ encrypted acquisition và khóa hợp lệ nếu có;
   unlock view bản sao bằng công cụ phù hợp, ghi mapping. Entropy cao không tự

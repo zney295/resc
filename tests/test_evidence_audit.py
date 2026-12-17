@@ -301,18 +301,20 @@ class EvidenceAuditTests(unittest.TestCase):
             audit.main(['audit', str(self.source), '--report', str(alias)])
 
 
-def exfat_set(name):
+def exfat_set(name, *, directory=False, flags=3, valid=10, cluster=5, size=12, name_flags=0):
     encoded = name.encode("utf-16le")
     slots = (len(encoded) + 29) // 30
     data = bytearray((slots + 2) * 32)
     data[0:2] = bytes([0x85, slots + 1])
-    data[32:36] = bytes([0xC0, 3, 0, len(encoded) // 2])
-    struct.pack_into("<Q", data, 40, 10)
-    struct.pack_into("<IQ", data, 52, 5, 12)
+    data[4] = 0x10 if directory else 0
+    data[32:36] = bytes([0xC0, flags, 0, len(encoded) // 2])
+    struct.pack_into("<Q", data, 40, valid)
+    struct.pack_into("<IQ", data, 52, cluster, size)
     for i in range(slots):
         offset = 64 + i * 32
         chunk = encoded[i * 30:(i + 1) * 30]
         data[offset] = 0xC1
+        data[offset + 1] = name_flags
         data[offset + 2:offset + 2 + len(chunk)] = chunk
     checksum = 0
     for i, byte in enumerate(data):
@@ -353,6 +355,65 @@ def fat_directory(cluster):
 
 
 class EvidenceAuditTest(unittest.TestCase):
+    def test_metadata_cli_checks_exfat_fields_and_only_hashes_requested_range(self):
+        # Each set has a matching checksum, including the inconsistent records.
+        empty = dict(valid=0, cluster=0, size=0)
+        entries = [
+            exfat_set("empty-dir", directory=True, flags=1, **empty),
+            exfat_set("empty-file", flags=1, **empty),
+            exfat_set("folder", directory=True, valid=4096, size=4096),
+            exfat_set("incomplete-dir", directory=True, size=4096),
+            exfat_set("oversized-dir", directory=True, valid=2**29, size=2**29),
+            exfat_set("misaligned-dir", directory=True, valid=12, size=12),
+            exfat_set("impossible-chain", flags=3, **empty),
+            exfat_set("no-allocation", flags=0, **empty),
+            exfat_set("bad/path"),
+            exfat_set("bad-flags", name_flags=1),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "metadata.img"
+            sector, start, end = 4096, 2, 260
+            image = bytearray((end + 1) * sector)
+            for i, entry in enumerate(entries, start):
+                image[i * sector:i * sector + len(entry)] = entry
+            # An otherwise valid set straddles the exclusive upper bound.
+            cut = exfat_set("outside")
+            image[end * sector - 32:end * sector - 32 + len(cut)] = cut
+            source.write_bytes(image)
+            command = [sys.executable, str(ROOT / "scripts/recovery.py"), "scan", str(source),
+                       "--kind", "METADATA_WITHOUT_VBR", "--sector-size", str(sector),
+                       "--start-lba", str(start), "--end-lba", str(end)]
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            scan, = json.loads(result.stdout)["scans"]
+            self.assertEqual(scan["result"]["counts_by_type"], {"EXFAT_ENTRY_SET": 3})
+            self.assertEqual([row["candidate"]["name"] for row in scan["first_page"]["hits"]],
+                             ["empty-dir", "empty-file", "folder"])
+            manifest = json.loads(Path(scan["evidence_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest, scan["result"])
+            spool = Path(scan["all_hits_file"])
+            self.assertIsNone(audit.verify_artifact(manifest, spool)["scan_image"])
+            verify = [sys.executable, str(ROOT / "scripts/evidence_audit.py"), "verify-artifact",
+                      scan["evidence_file"], str(spool), "--scan-image", str(source)]
+            result = subprocess.run(verify, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["scan_image"], {
+                "offset_bytes": start * sector, "length_bytes": (end - start) * sector,
+                "whole_image_read": False,
+                "verified_sha256": hashlib.sha256(image[start * sector:end * sector]).hexdigest()})
+            self.assertEqual(source.read_bytes(), image)
+            other = root / "comparison.img"
+            image[start * sector - 1] ^= 1
+            image[end * sector] ^= 1
+            other.write_bytes(image)
+            audit.verify_artifact(manifest, spool, scan_image=other)
+            image[end * sector - 1] ^= 1
+            other.write_bytes(image)
+            with self.assertRaisesRegex(ValueError, "range SHA-256 differs"):
+                audit.verify_artifact(manifest, spool, scan_image=other)
+            other.write_bytes(image[:end * sector - 1])
+            with self.assertRaisesRegex(ValueError, "exceeds image capacity"):
+                audit.verify_artifact(manifest, spool, scan_image=other)
+
     def test_metadata_scan_and_sealed_spool(self):
         for sector in (512, 4096):
             with self.subTest(sector=sector), tempfile.TemporaryDirectory() as directory:
@@ -407,7 +468,9 @@ class EvidenceAuditTest(unittest.TestCase):
                     manifest_path = stored / f"{job}_evidence.json"
                     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
                     spool = stored / f"{job}_hits.jsonl"
-                    self.assertEqual(audit.verify_artifact(manifest, spool)["hits_count"], 4)
+                    verified = audit.verify_artifact(manifest, spool, scan_image=source)
+                    self.assertEqual(verified["hits_count"], 4)
+                    self.assertTrue(verified["scan_image"]["whole_image_read"])
                     result = subprocess.run(
                         [sys.executable, str(ROOT / "scripts/evidence_audit.py"),
                          "verify-artifact", str(manifest_path), str(spool)],
@@ -430,6 +493,8 @@ class EvidenceAuditTest(unittest.TestCase):
                             {"output_byte_offset": 0, "source_byte_offset": 511, "length_bytes": 4,
                              "start_lba": 0, "end_lba_exclusive": 2}]}
             self.assertEqual(audit.verify_artifact(manifest, payload)["status"], "AUDITED")
+            with self.assertRaisesRegex(ValueError, "requires a metadata scan"):
+                audit.verify_artifact(manifest, payload, scan_image=payload)
             manifest["source_lba_ranges"][0]["end_lba_exclusive"] = 1
             with self.assertRaisesRegex(ValueError, "provenance extent"):
                 audit.verify_artifact(manifest, payload)

@@ -29,8 +29,12 @@ Không biết tên/loại file vẫn bắt đầu được; không cần ép ng�
    ngữ nghĩa codec, không xác định cluster chưa cấp phát và không cho xác suất
    đúng. Nhiều candidate hợp cấu trúc phải được giữ riêng.
 6. `analyze_file_candidate` hỗ trợ AUTO/JPEG/PNG/MP4/MOV. PNG CRC/JPEG markers
-   không decode pixel. MP4 validator kiểm box/chunk starts, chưa mọi sample extent.
+   không decode pixel. Với MP4/MOV kiểm `sample_extents_verified` trên từng plan.
+   Đặt `require_video_samples: true` khi xuất nếu cần đủ bảng và mọi mẫu nằm trong mdat.
    Candidate terminator có thể ngắn hơn plan; trim theo logical order trước export.
+   `scripts/video_rebuild.py order` thử 2–6 mảnh với FFmpeg hoặc tối đa 7 khi
+   biết SHA-256. `rebuild` chỉ nhận một mdat AVC/MJPEG đơn luồng có đủ dữ liệu.
+   Giữ riêng bản dựng lại, ghi tốc độ khung hình và nguồn tham chiếu.
 7. Xuất qua `CARVE_BY_BYTE_RANGES`, poll DATA_EXTRACTION và kiểm manifest/hash/
    định dạng. FFmpeg decode chỉ kiểm decoder; video ghép sai vẫn có thể decode.
 8. Không dựng bytes thiếu bằng AI rồi gắn nhãn nguồn gốc. Donor metadata/remux/

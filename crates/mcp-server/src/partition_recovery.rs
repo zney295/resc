@@ -118,6 +118,26 @@ fn volume<R: RawStorageReader>(
     confirmed_bounds: bool,
 ) -> Result<Value> {
     let primary = read_sector(disk, start)?;
+    if crate::exfat::probe(disk, start, partition_sectors, &primary)? {
+        let mut report = json!({"partition_start_lba":start,"partition_sectors":partition_sectors,
+            "boundary_source":if confirmed_bounds {"validated_partition_table"} else {"image_remainder_assumption"},
+            "primary_classification":"UNVERIFIED","backup_candidates":[]});
+        match crate::exfat::boot(disk, start, partition_sectors) {
+            Ok(boot) => {
+                if !boot.backup {
+                    report["primary_classification"] = json!("exFAT");
+                }
+                report["exfat_boot_source"] = json!(if boot.backup { "backup" } else { "primary" });
+                report["next_step"] =
+                    json!("Check exFAT allocation and names with TSK_TREE_EXTRACT");
+            }
+            Err(e) if e.is::<std::io::Error>() => return Err(e),
+            Err(e) => {
+                report["exfat_error"] = json!(e.to_string());
+            }
+        }
+        return Ok(report);
+    }
     let ntfs = analyze_ntfs_vbr(&primary);
     let fat = analyze_fat32(&primary);
     let primary_ntfs = ntfs_valid(&primary, sector_size, partition_sectors);
@@ -229,12 +249,8 @@ pub fn analyze<R: RawStorageReader>(
     }
     let mut selected: Vec<(u64, u64, bool)> = match partition_start_lba {
         Some(start) => {
-            let known = layout.partitions.iter().find(|p| p.start_lba == start);
-            vec![(
-                start,
-                known.map_or(capacity - start, |p| p.sector_count),
-                known.is_some(),
-            )]
+            let known = layout.partition_sectors(start);
+            vec![(start, known.unwrap_or(capacity - start), known.is_some())]
         }
         None if !layout.partitions.is_empty() => layout
             .partitions

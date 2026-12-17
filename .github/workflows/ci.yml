@@ -54,6 +54,10 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install GNU ddrescue and FFmpeg for synthetic recovery tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gddrescue ffmpeg e2fsprogs
+
       - name: Run End-to-End Forensic Test Suite
         run: python tests/test_e2e_recovery.py
 
@@ -66,9 +70,11 @@ jobs:
       - name: Run Three-Case Integration Tests
         run: python tests/test_three_cases.py
 
-      - name: Install GNU ddrescue for synthetic acquisition tests
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y gddrescue
+      - name: Run exFAT, deleted MFT, acquisition map and video sample tests
+        run: python tests/test_recovery_upgrades.py
+
+      - name: Exercise deleted exFAT, USN, NTFS streams, EXT4 and video reconstruction
+        run: python tests/test_advanced_recovery.py
 
       - name: Run Rescue Acquisition and Transfer Tests
         run: python tests/test_rescue.py

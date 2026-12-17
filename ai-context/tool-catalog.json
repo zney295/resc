@@ -60,7 +60,7 @@
       "name": "scan_disk_topology"
     },
     {
-      "description": "Read-only triage of MBR/GPT, sampled NTFS/FAT32 boot geometry, exFAT/BitLocker markers and entropy; recommends multiple recovery routes without applying patches. Samples do not prove overwrite, encryption, physical health or recoverability.",
+      "description": "Read-only triage of MBR/GPT, sampled NTFS/FAT32/exFAT boot geometry, BitLocker markers and entropy; recommends multiple recovery routes without applying patches. Samples do not prove overwrite, encryption, physical health or recoverability.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -76,7 +76,7 @@
       "name": "diagnose_recovery"
     },
     {
-      "description": "Inspect MP4/MOV box bounds and stco/co64 chunk starts through an ordered, non-overlapping byte reconstruction plan. Skips media payload; bounded to 4096 boxes, depth 12 and 65536 chunk offsets. STRUCTURE_CONSISTENT is not decode verification. Fragmented MP4 needs an external demuxer. Does not write source or output.",
+      "description": "Inspect MP4/MOV box bounds and sample extents using stsc, stsz/stz2 and stco/co64. Check sample_extents_verified for full byte coverage through an ordered, non-overlapping byte reconstruction plan. Skips media payload; bounded to 4096 boxes, depth 12 and 65536 chunk offsets. STRUCTURE_CONSISTENT is not decode verification. Fragmented MP4 needs an external demuxer. Does not write source or output.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -223,16 +223,25 @@
       "name": "inspect_sector_structure"
     },
     {
-      "description": "NotImplemented: deleted-record and journal recovery. This tool returns an explicit error.",
+      "description": "Start NTFS_USN_SCAN for change records v2/v3 in the allocated $Extend/$UsnJrnl:$J stream. Poll job_id and read paginated hits. No journal replay or content recovery.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "max_records": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
           "partition_start_lba": {
             "minimum": 0,
             "type": "integer"
           },
           "session_id": {
             "type": "string"
+          },
+          "start_record": {
+            "minimum": 16,
+            "type": "integer"
           }
         },
         "required": [
@@ -244,7 +253,7 @@
       "name": "scan_filesystem_journals"
     },
     {
-      "description": "Run a cancellable background job. FAT32_DELETED_SCAN inspects deleted SFN entries in a FAT32 root directory; params partition_start_lba required, max_clusters default 256 (1..4096). Bounded candidate evidence, not guaranteed undelete. ISO_BMFF_BOX_SCAN finds plausible ftyp/moov/mdat/moof headers with declared lengths; hits are not validated files or proven fragment matches. SIMD, ISO_BMFF_BOX_SCAN and METADATA_WITHOUT_VBR jobs accept start_lba/end_lba (exclusive) or count_sectors. Read metadata candidates with read_scan_hits. DD_RESCUE_CLONE requires destination_image and optional mapfile; uses native block copying, no resume. FRAGMENT_PREFILTER requires first_fragment_end_lba; optional candidate_start_lba/candidate_end_lba/cluster_sectors. Fragment scores are heuristics, not format validation. Poll returns counts and bounded samples.",
+      "description": "Run a cancellable background job. EXFAT_DELETED_SCAN needs partition_start_lba. Use entry_id from an extractable hit for export. Each of NTFS_USN_SCAN, NTFS_STREAM_SCAN and NTFS_DELETED_SCAN requires partition_start_lba, accepts start_record (>=16) and max_records (1..65536, default 4096). Use next_record and read_scan_hits. FAT32_DELETED_SCAN inspects deleted SFN entries in a FAT32 root directory; params partition_start_lba required, max_clusters default 256 (1..4096). Bounded candidate evidence, not guaranteed undelete. ISO_BMFF_BOX_SCAN finds plausible ftyp/moov/mdat/moof headers with declared lengths; hits are not validated files or proven fragment matches. SIMD, ISO_BMFF_BOX_SCAN and METADATA_WITHOUT_VBR jobs accept start_lba/end_lba (exclusive) or count_sectors. Read metadata candidates with read_scan_hits. DD_RESCUE_CLONE requires destination_image and optional mapfile; uses native block copying, no resume. FRAGMENT_PREFILTER requires first_fragment_end_lba; optional candidate_start_lba/candidate_end_lba/cluster_sectors. Fragment scores are heuristics, not format validation. Poll returns counts and bounded samples.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -256,7 +265,11 @@
               "FRAGMENT_PREFILTER",
               "DD_RESCUE_CLONE",
               "ISO_BMFF_BOX_SCAN",
-              "FAT32_DELETED_SCAN"
+              "FAT32_DELETED_SCAN",
+              "NTFS_DELETED_SCAN",
+              "NTFS_USN_SCAN",
+              "NTFS_STREAM_SCAN",
+              "EXFAT_DELETED_SCAN"
             ],
             "type": "string"
           },
@@ -395,7 +408,7 @@
       "name": "virtual_patch_and_verify"
     },
     {
-      "description": "Starts a DATA_EXTRACTION job immediately; poll_async_job reports bytes_written and accepts cancellation. Each output has a SHA-256 provenance manifest, staged before data publication. Exclusive output creation, no overwrite. CARVE_BY_BYTE_RANGES params: ranges [{source_byte_offset,length_bytes}] in output order, optional filename; no overlap, no inferred fragment order or format validation. CARVE_BY_LBA_RANGES params: ranges [{start_lba,count}], optional filename. TSK_TREE_EXTRACT uses native parsers through RAM, params: {partition_start_lba}; exports allocated user files recursively, not deleted records or alternate streams. Tree quotas: 10000 files, 8 GiB, depth 64; errors preserve completed files, remove current incomplete file.",
+      "description": "Starts a DATA_EXTRACTION job immediately; poll_async_job reports bytes_written and accepts cancellation. Each output has a SHA-256 provenance manifest, staged before data publication. Exclusive output creation, no overwrite. CARVE_BY_BYTE_RANGES params: ranges [{source_byte_offset,length_bytes}] in output order, optional filename and require_video_samples (default false). Strict MP4/MOV mode requires verified sample extents, without decoding. No overlap or inferred fragment order. CARVE_BY_LBA_RANGES params: ranges [{start_lba,count}], optional filename. All modes accept optional params.acquisition_map (regular ddrescue map path) and acquisition_map_sha256. Check partial status. EXFAT_DELETED_EXTRACT takes partition_start_lba and entry_id. NTFS_STREAM_EXTRACT takes partition_start_lba, record_number, sequence_number and optional deleted, expected_sha256. Sparse and LZNT1 supported. EFS AES-256 needs a host-provided FEK and expected plaintext hash. NTFS_DELETED_EXTRACT requires partition_start_lba, record_number and sequence_number from a scan, optional filename. Rechecks allocation. TSK_TREE_EXTRACT uses native NTFS/FAT/exFAT/clean EXT4 extent parsers through RAM, params: {partition_start_lba}; exports allocated user files recursively, not deleted records or alternate streams. Tree quotas: 10000 files, 8 GiB, depth 64; errors preserve completed files, remove current incomplete file.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -403,7 +416,10 @@
             "enum": [
               "CARVE_BY_LBA_RANGES",
               "CARVE_BY_BYTE_RANGES",
-              "TSK_TREE_EXTRACT"
+              "TSK_TREE_EXTRACT",
+              "NTFS_DELETED_EXTRACT",
+              "EXFAT_DELETED_EXTRACT",
+              "NTFS_STREAM_EXTRACT"
             ],
             "type": "string"
           },

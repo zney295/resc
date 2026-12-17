@@ -18,6 +18,10 @@ tự tăng timeout/retry để giả có addressable media.
   range [start_lba,end_lba), tool version, start/end và terminal state.
 - `extract_recovered_data` trả DATA_EXTRACTION job. `start_async_disk_job` có các
   loại scan/native clone theo live schema. Không đợi file xuất đồng bộ trong reply.
+- `scan_filesystem_journals` khởi chạy `NTFS_USN_SCAN`. Đọc hit theo cursor,
+  dùng `next_record` khi cần dò tiếp MFT. Với `EXFAT_DELETED_SCAN` giữ
+  `entry_id`. Với `NTFS_STREAM_SCAN` giữ record, sequence và trạng thái xóa.
+  Không truyền khóa EFS qua công cụ MCP.
 - Poll vừa đủ để theo dõi, không busy-loop hoặc thông báo hoàn tất khi mới start.
   Hình trạng thái thật: `{"Running":{...}}`, `{"Completed":{"result":...}}`,
   `{"Failed":{"error":...}}` hoặc chuỗi `"Cancelled"`.

@@ -4,15 +4,19 @@
 It combines a Rust JSON-RPC engine, Python command-line tools and five recovery skills
 for Codex and Antigravity/Gemini. It inspects disk images, tests filesystem repairs
 in a durable virtual overlay, and exports supported files with SHA-256 provenance.
+See the [latest recovery features and test evidence](docs/research/advanced-recovery.vi.md)
+and the [initial four upgrades](docs/research/four-upgrades.vi.md).
 
 **Tiếng Việt:** Bộ skill cứu dữ liệu cho AI: chẩn đoán ảnh đĩa USB/SSD/HDD,
-thử sửa metadata trong overlay và xuất file NTFS/FAT vào vị trí riêng.
+thử sửa metadata trong overlay và xuất tệp NTFS, FAT, exFAT hoặc EXT4 được hỗ trợ
+vào vị trí riêng.
+Xem [báo cáo kiểm chứng khả năng đọc, phân tích và phục hồi](docs/research/engine-review.vi.md).
 
 [What resc does and FAQ](docs/discover-resc.md) · [Download Windows toolkit](https://github.com/zney295/resc/releases/latest) · [Installation guide](docs/recovery-guide.vi.md) · [Current capabilities](docs/engine-capabilities.md)
 
 > **Implementation status:** See [implemented capabilities and limitations](docs/engine-capabilities.md)
 > for the hardened engine's actual behavior: 512/4096-byte sectors, durable overlay WAL,
-> asynchronous extraction, paginated hits and SHA-256 provenance manifests. Native NTFS/FAT reads use the overlay;
+> asynchronous extraction, paginated hits and SHA-256 provenance manifests. Native filesystem reads use the overlay;
 > unsupported features return explicit errors. Historical feature claims below are
 > not a substitute for this capability reference or the live MCP tool schema.
 
@@ -90,7 +94,7 @@ When a USB drive or hard disk turns `RAW`, loses its partition table, or suffers
 **`resc` bridges this gap.** However, you cannot simply feed a 500GB raw disk image into an LLM's context window. 
 
 `resc` implements a **Hybrid Brain & Muscle Architecture**:
-* **The Rust engine:** Provides read-only image I/O, Windows physical I/O, streaming signature discovery, entropy measurements, MBR/GPT validation, native NTFS/FAT traversal and bounded MP4/MOV structure inspection. Actual throughput depends on the source and hardware.
+* **The Rust engine** reads images and supported Windows devices, scans signatures, measures entropy, validates MBR/GPT, traverses supported NTFS, FAT, exFAT and clean EXT4 volumes, and inspects MP4/MOV structure within documented limits.
 * **The Brain (AI Agent via MCP):** Receives ultra-compact **< 5KB JSON Anomaly Reports**, diagnoses structural corruption, tests hex patches safely in **RAM (Copy-on-Write Overlay)**, and orchestrates file extraction.
 
 ---
@@ -204,9 +208,13 @@ The server reports MCP protocol version `2024-11-05` at initialization.
 
 The main workflow is open → diagnose → inspect/scan → validate an evidence-based
 repair or reconstruction → export asynchronously → verify provenance/content.
-`scan_filesystem_journals` remains an explicit NotImplemented endpoint. New video
-box scanning and byte-range exports supplement native NTFS/FAT allocated-file
-extraction. They do not automatically reconstruct arbitrary fragmented files.
+`scan_filesystem_journals` starts an asynchronous NTFS USN v2/v3 scan.
+Native tree extraction handles NTFS/FAT/exFAT and clean EXT4 extent volumes
+with metadata checksums. Dedicated scans cover deleted NTFS and exFAT files,
+NTFS sparse streams, LZNT1 and key-assisted EFS recovery. Pass an acquisition
+map to label unresolved bytes. The separate `scripts/video_rebuild.py` CLI
+tests bounded fragment orders and can regenerate an index for supported
+video-only AVC or MJPEG payloads.
 
 ---
 
@@ -261,7 +269,7 @@ resc/
 
 `resc` applies defensive checks when handling untrusted, corrupted disk media:
 
-* **Verified test results:** Local Windows validation passed **46 unit tests**, **16 synthetic E2E groups**, and **1,000,000 deterministic malformed-input cases** across MBR, GPT, NTFS boot-sector and FAT32 parsers with no observed panics. This regression corpus is not a completed libFuzzer campaign or proof of safety for every input.
+* **Verified test results** include 77 Rust tests and 16 synthetic end-to-end groups on each of Windows and Linux, plus 116 Python tests across the two platforms. The parser suite exercises 1,000,000 deterministic malformed inputs across MBR, GPT, NTFS boot-sector and FAT32 parsers. [Test report](docs/research/advanced-recovery.vi.md#bằng-chứng-kiểm-thử)
 * **Persistent CoW overlay:** Patches for **512-byte and 4096-byte logical sectors** are synced to a session Write-Ahead Log (`.wal`) before changing RAM. Retained image sessions can replay verified records after restart when source identity and geometry match. Preserve `RESC_SESSION_ROOT`; interrupted jobs do not resume automatically.
 * **TOCTOU and overwrite protection:** Background extraction uses no-follow flags and platform handle identity checks before writes. Exclusive `.part` files, `sync_all`, metadata-first publication and rollback protect clone/mapfile and file/manifest pairs. This is a recoverable protocol, not one atomic transaction across power loss. Completed extractions include SHA-256 provenance manifests (`.manifest.json`).
 * **Kernel I/O boundaries:** Windows overlapped reads request `CancelIoEx` after a 500 ms timeout or job cancellation. Buffers remain alive until kernel completion; an unresponsive driver can still delay cancellation. There is no guaranteed hard deadline when the driver does not complete its request.

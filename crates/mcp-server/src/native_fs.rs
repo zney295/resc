@@ -128,10 +128,11 @@ impl<R: RawStorageReader> Write for VolumeReader<'_, R> {
     }
 }
 
-fn volume<R: RawStorageReader>(
-    disk: &mut VirtualDiskOverlay<R>,
+fn volume<'a, R: RawStorageReader>(
+    disk: &'a mut VirtualDiskOverlay<R>,
     lba: u64,
-) -> Result<(&'static str, VolumeReader<'_, R>)> {
+    layout: &crate::topology::Layout,
+) -> Result<(&'static str, VolumeReader<'a, R>)> {
     let mut boot = vec![0; disk.sector_size()];
     disk.read_sectors(lba, 1, &mut boot)?;
     if boot[510..512] != [0x55, 0xaa] {
@@ -184,6 +185,14 @@ fn volume<R: RawStorageReader>(
         ("FAT", total)
     };
     let length = sectors.checked_mul(bps).context("Volume length overflow")?;
+    // A BPB sector can differ in size from a session LBA. Compare in session
+    // units before letting the filesystem parser read any file or index.
+    if layout
+        .partition_sectors(lba)
+        .is_some_and(|limit| length.div_ceil(disk.sector_size() as u64) > limit)
+    {
+        bail!("{kind} volume exceeds enclosing partition bounds");
+    }
     let mut reader = VolumeReader::new(disk, lba, length)?;
     reader.data_region = data_region;
     Ok((kind, reader))
@@ -269,8 +278,16 @@ pub struct MountReport {
 pub fn validate_mount<R: RawStorageReader>(
     disk: &mut VirtualDiskOverlay<R>,
     lba: u64,
+    layout: &crate::topology::Layout,
 ) -> Result<MountReport> {
-    let (kind, mut reader) = volume(disk, lba)?;
+    if crate::exfat::detected(disk, lba, layout)? {
+        let report = crate::exfat::plan(disk, lba, layout, None, None)?.report;
+        if report.valid_file_entries == 0 {
+            bail!("No valid file entry in exFAT root");
+        }
+        return Ok(report);
+    }
+    let (kind, mut reader) = volume(disk, lba, layout)?;
     let mut report = MountReport {
         filesystem: kind.into(),
         root_entries: 0,
@@ -350,11 +367,28 @@ pub fn extract_tree<R: RawStorageReader>(
     progress: &crate::extraction::ExtractionProgress<'_>,
     audit: &crate::manifest::AuditContext,
 ) -> Result<serde_json::Value> {
-    validate_mount(disk, lba)?;
-    let (kind, mut reader) = volume(disk, lba)?;
+    let sector_size = disk.sector_size() as u32;
+    let layout = crate::topology::read_layout(disk, sector_size)?;
+    if crate::exfat::detected(disk, lba, &layout)? {
+        return crate::exfat::plan(
+            disk,
+            lba,
+            &layout,
+            Some(progress),
+            audit.acquisition.as_deref(),
+        )?
+        .export(disk, output, progress, audit);
+    }
+    if crate::ext4::detected(disk, lba, &layout)? {
+        return crate::ext4::extract(disk, lba, &layout, output, progress, audit);
+    }
+    validate_mount(disk, lba, &layout)?;
+    let (kind, mut reader) = volume(disk, lba, &layout)?;
     let trace = reader.trace.clone();
     let mut files = 0u64;
     let mut total = 0u64;
+    let mut zeros = 0;
+    let mut transformed = 0;
     if kind == "NTFS" {
         let ntfs = Ntfs::new(&mut reader)?;
         let root = ntfs.root_directory(&mut reader)?;
@@ -414,9 +448,37 @@ pub fn extract_tree<R: RawStorageReader>(
                         .context("Missing unnamed NTFS data stream")??;
                     let attribute = item.to_attribute()?;
                     if !attribute.flags().is_empty() {
-                        bail!(
-                            "NotImplemented: compressed, encrypted or sparse NTFS attribute export"
-                        );
+                        if attribute.flags().bits() & 0x4000 != 0 {
+                            bail!("EFS needs a separate NTFS_STREAM_EXTRACT request with FEK and expected SHA-256");
+                        }
+                        if files >= 10000 || transformed >= 256 {
+                            bail!("NTFS transformed file budget exceeded")
+                        }
+                        let request = crate::ntfs_deleted::special::Request {
+                            record_number: file.file_record_number(),
+                            sequence_number: file.sequence_number(),
+                            partition_start_lba: lba,
+                            deleted: false,
+                            filename: Some(name),
+                            expected_sha256: None,
+                        };
+                        let result = crate::ntfs_deleted::special::extract(
+                            reader.disk,
+                            request,
+                            &parent,
+                            progress,
+                            audit,
+                            (8u64 << 30) - total,
+                        )?;
+                        files += 1;
+                        transformed += 1;
+                        total += result["size_bytes"]
+                            .as_u64()
+                            .context("Missing stream size")?;
+                        zeros += result["logical_zero_bytes"]
+                            .as_u64()
+                            .context("Missing zero count")?;
+                        continue;
                     }
                     let value = attribute.value(&mut reader)?;
                     let expected = value.len();
@@ -515,7 +577,7 @@ pub fn extract_tree<R: RawStorageReader>(
         bail!("No user files extracted");
     }
     Ok(
-        serde_json::json!({"status":"extracted", "mode":"TSK_TREE_EXTRACT", "backend":"native_overlay", "files_extracted":files, "total_bytes_recovered":total}),
+        serde_json::json!({"status":"extracted", "mode":"TSK_TREE_EXTRACT", "backend":"native_overlay", "files_extracted":files, "total_bytes_recovered":total-zeros,"logical_zero_bytes":zeros}),
     )
 }
 

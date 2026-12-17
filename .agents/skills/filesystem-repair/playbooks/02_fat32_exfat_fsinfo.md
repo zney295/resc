@@ -16,11 +16,13 @@ kiểm tra bảo thủ; không nâng unknown multi-cluster candidate thành file
 
 ## exFAT
 
-Native exFAT recovery/checksum/mount chưa có. Boot checksum không phải XOR đơn
-giản; specification loại trừ các byte VolumeFlags/PercentInUse ở offsets 106,
+Native exFAT kiểm vùng boot và xuất cây tệp được cấp phát qua `TSK_TREE_EXTRACT`.
+Boot checksum loại trừ các byte VolumeFlags/PercentInUse ở offsets 106,
 107,112. Không dùng thuật toán thiếu trường loại trừ hoặc copy 12 sectors rồi
 công bố Windows nhận được dữ liệu. Main/backup không bắt buộc byte-identical ở
 các trường mutable.
 
-Giữ ảnh rồi external handoff bằng engine hiểu boot regions, FAT, allocation bitmap,
-upcase/directory entry checks. Không chạy sửa ghi lên nguồn.
+Kiểm active FAT, bitmap và bảng viết hoa. Tách phần đuôi logic sau ValidDataLength
+khỏi byte gốc. Mục đã xóa còn nguyên trong thư mục đang dùng có thể quét bằng
+`EXFAT_DELETED_SCAN`. Dùng `entry_id` của hit đủ điều kiện với
+`EXFAT_DELETED_EXTRACT`. Không tự điền chuỗi FAT bị mất.

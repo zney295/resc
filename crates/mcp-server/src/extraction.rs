@@ -44,11 +44,13 @@ struct Carve {
 struct ByteCarve {
     ranges: Vec<crate::byte_view::ByteRange>,
     filename: Option<String>,
+    #[serde(default)]
+    require_video_samples: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Tree {
-    partition_start_lba: u64,
+pub struct Tree {
+    pub partition_start_lba: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,10 +62,40 @@ pub struct ExtractionRequest {
 
 pub fn run(
     session: &Arc<RecoverySession>,
-    request: ExtractionRequest,
+    mut request: ExtractionRequest,
     progress: &ExtractionProgress<'_>,
 ) -> Result<Value> {
     progress.check()?;
+    let mut acquisition = None;
+    if let Some(fields) = request.params.as_mut().and_then(Value::as_object_mut) {
+        let expected = fields
+            .remove("acquisition_map_sha256")
+            .map(serde_json::from_value::<String>)
+            .transpose()?;
+        if let Some(path) = fields.remove("acquisition_map") {
+            let path = serde_json::from_value::<String>(path)?;
+            acquisition = Some(Arc::new(crate::acquisition::Map::load(
+                Path::new(&path),
+                expected.as_deref(),
+                session.total_sectors * session.sector_size as u64,
+            )?));
+        } else {
+            ensure!(expected.is_none(), "Missing acquisition_map");
+        }
+    }
+    let mut result = run_with_map(session, request, progress, &acquisition)?;
+    if let Some(map) = acquisition {
+        map.summarize(&mut result);
+    }
+    Ok(result)
+}
+
+fn run_with_map(
+    session: &Arc<RecoverySession>,
+    request: ExtractionRequest,
+    progress: &ExtractionProgress<'_>,
+    acquisition: &Option<Arc<crate::acquisition::Map>>,
+) -> Result<Value> {
     match request.mode.as_str() {
         "CARVE_BY_LBA_RANGES" => {
             let config: Carve =
@@ -91,13 +123,14 @@ pub fn run(
                     )
                     .context("Total extraction size overflow")?;
             }
-            let (context, revision) = {
+            let (mut context, revision) = {
                 let disk = session.lock_for_job(progress.cancel)?;
                 (
                     crate::manifest::AuditContext::from_disk(&disk, &session.target_path),
                     disk.revision(),
                 )
             };
+            context.acquisition = acquisition.clone();
             let mut output = crate::manifest::AuditedOutput::new(
                 &context,
                 Path::new(&request.output_dir),
@@ -151,13 +184,26 @@ pub fn run(
                 serde_json::from_value(request.params.context("Missing byte ranges")?)?;
             let capacity = session.total_sectors * session.sector_size as u64;
             let total = crate::byte_view::validate(&config.ranges, capacity)?;
-            let (context, revision) = {
-                let disk = session.lock_for_job(progress.cancel)?;
+            let (mut context, revision) = {
+                let mut disk = session.lock_for_job(progress.cancel)?;
+                if config.require_video_samples {
+                    let mut operation = disk.operation(Arc::clone(progress.cancel));
+                    let mut view =
+                        crate::byte_view::ByteView::new(&mut *operation, &config.ranges, capacity)?;
+                    let report = disk_parsers::iso_bmff::analyze(&mut view, total)?;
+                    ensure!(
+                        report.sample_extents_verified
+                            && report.classification == "STRUCTURE_CONSISTENT",
+                        "Video sample coverage unverified ({})",
+                        report.classification
+                    );
+                }
                 (
                     crate::manifest::AuditContext::from_disk(&disk, &session.target_path),
                     disk.revision(),
                 )
             };
+            context.acquisition = acquisition.clone();
             let mut output = crate::manifest::AuditedOutput::new(
                 &context,
                 Path::new(&request.output_dir),
@@ -202,7 +248,41 @@ pub fn run(
             result["mode"] = json!("CARVE_BY_BYTE_RANGES");
             result["total_bytes_recovered"] = json!(total);
             result["format_validated"] = json!(false);
+            result["sample_extents_verified"] = json!(config.require_video_samples);
             Ok(result)
+        }
+        "NTFS_DELETED_EXTRACT" | "EXFAT_DELETED_EXTRACT" | "NTFS_STREAM_EXTRACT" => {
+            let params = request.params.context("Missing stream parameters")?;
+            let mut disk = session.lock_for_job(progress.cancel)?;
+            let mut context = crate::manifest::AuditContext::from_disk(&disk, &session.target_path);
+            context.acquisition = acquisition.clone();
+            let mut operation = disk.operation(Arc::clone(progress.cancel));
+            if request.mode == "EXFAT_DELETED_EXTRACT" {
+                return crate::exfat::deleted::extract(
+                    &mut operation,
+                    serde_json::from_value(params)?,
+                    Path::new(&request.output_dir),
+                    progress,
+                    &context,
+                );
+            }
+            if request.mode == "NTFS_STREAM_EXTRACT" {
+                return crate::ntfs_deleted::special::extract(
+                    &mut operation,
+                    serde_json::from_value(params)?,
+                    Path::new(&request.output_dir),
+                    progress,
+                    &context,
+                    8 << 30,
+                );
+            }
+            crate::ntfs_deleted::extract(
+                &mut operation,
+                serde_json::from_value(params)?,
+                Path::new(&request.output_dir),
+                progress,
+                &context,
+            )
         }
         "TSK_TREE_EXTRACT" => {
             let config: Tree = serde_json::from_value(
@@ -217,7 +297,8 @@ pub fn run(
             )?;
             let directory = probe.parent().context("Invalid output parent")?;
             let mut disk = session.lock_for_job(progress.cancel)?;
-            let context = crate::manifest::AuditContext::from_disk(&disk, &session.target_path);
+            let mut context = crate::manifest::AuditContext::from_disk(&disk, &session.target_path);
+            context.acquisition = acquisition.clone();
             let mut operation = disk.operation(Arc::clone(progress.cancel));
             crate::native_fs::extract_tree(
                 &mut operation,
@@ -229,6 +310,51 @@ pub fn run(
             )
         }
         _ => anyhow::bail!("NotImplemented: extraction mode {}", request.mode),
+    }
+}
+
+/// Planned filesystem stream. No bytes beyond exFAT ValidDataLength are read.
+pub struct StreamPlan {
+    pub ranges: Vec<crate::manifest::SourceRange>,
+    pub zero_tail: u64,
+    pub evidence: Value,
+}
+impl StreamPlan {
+    pub fn export<R: core_io::RawStorageReader>(
+        self,
+        disk: &mut core_io::VirtualDiskOverlay<R>,
+        parent: &Path,
+        name: &str,
+        progress: &ExtractionProgress<'_>,
+        audit: &crate::manifest::AuditContext,
+    ) -> Result<Value> {
+        progress.check()?;
+        let mut output = crate::manifest::AuditedOutput::new(audit, parent, name)?;
+        let mut buffer = vec![0u8; 65536];
+        for range in &self.ranges {
+            disk.seek(SeekFrom::Start(range.source_byte_offset))?;
+            let mut remaining = range.length_bytes;
+            while remaining > 0 {
+                progress.check()?;
+                let n = remaining.min(buffer.len() as u64) as usize;
+                disk.read_exact(&mut buffer[..n])?;
+                output.write(&buffer[..n])?;
+                progress.written(n as u64);
+                remaining -= n as u64;
+            }
+        }
+        buffer.fill(0);
+        let mut remaining = self.zero_tail;
+        while remaining > 0 {
+            progress.check()?;
+            let n = remaining.min(buffer.len() as u64) as usize;
+            output.write(&buffer[..n])?;
+            progress.written(n as u64);
+            remaining -= n as u64;
+        }
+        progress.check()?;
+        output.update_bad_sectors(&disk.bad_sector_ranges());
+        output.finish_stream(self.ranges, self.zero_tail, Some(self.evidence))
     }
 }
 

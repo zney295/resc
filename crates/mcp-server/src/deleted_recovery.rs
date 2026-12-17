@@ -113,9 +113,9 @@ impl Geometry {
         // If a valid partition table declares this volume, honor its stricter
         // extent. An explicitly selected orphan volume remains inspectable.
         let layout = crate::topology::read_layout(disk, sector as u32)?;
-        if let Some(partition) = layout.partitions.iter().find(|p| p.start_lba == start) {
+        if let Some(partition_sectors) = layout.partition_sectors(start) {
             ensure!(
-                total <= partition.sector_count,
+                total <= partition_sectors,
                 "FAT32 volume exceeds enclosing partition bounds"
             );
         }

@@ -61,11 +61,13 @@ its device preview, confirmation token and data-loss acceptance are required.
 
 ## Which filesystems and deleted files are supported?
 
-Native allocated-file tree extraction supports NTFS/FAT. FAT32 deleted scanning
-is limited to root short-name entries and conservative candidate checks. Header
-inspection also reports exFAT and ext-family evidence; this does not imply tree
-extraction support. Deleted NTFS records, exFAT/EXT4 tree extraction, arbitrary
-fragment reordering and missing-moov regeneration are not implemented.
+Native tree extraction covers allocated files on NTFS, FAT, exFAT and supported
+clean EXT4 volumes. FAT32 deleted scanning is limited to root short-name entries.
+Deleted NTFS and exFAT extraction needs intact metadata and free allocation.
+NTFS USN scanning reports historical changes. Dedicated export handles sparse
+and LZNT1 streams, and EFS AES-256 with the correct file encryption key and an
+expected plaintext hash. The video CLI tests bounded fragment orders and rebuilds
+indexes for supported video-only streams. [Tested limits](engine-capabilities.md)
 
 ## Can I use resc without Rust?
 

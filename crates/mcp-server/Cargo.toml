@@ -20,6 +20,9 @@ crc32fast = "1.4"
 sha2 = "0.10"
 futures-util = "0.3"
 windows-sys = { workspace = true }
+aes = { version = "0.8.4", features = ["zeroize"] }
+crc32c = "0.6"
+zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

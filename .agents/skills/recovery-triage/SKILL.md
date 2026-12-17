@@ -54,8 +54,9 @@ báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên
    rồi `diagnose_recovery`, `scan_disk_topology`. Chỉ dùng đề xuất backup đã kiểm
    geometry/identity trong overlay. `SUCCESS` xác nhận root traversal và file entry,
    không xác nhận mọi file hoặc thiết bị vật lý đã sửa.
-6. **Tìm dữ liệu:** ưu tiên allocated extents NTFS/FAT. FAT32 deleted scan chỉ root
-   SFN và candidate có giới hạn. Khi cần, scan signature/VBR/video trên ảnh với
+6. **Tìm dữ liệu:** ưu tiên allocated extents NTFS/FAT/exFAT. FAT32 deleted scan chỉ root
+   SFN. NTFS đã xóa dùng `NTFS_DELETED_SCAN` và kiểm lại bằng `NTFS_DELETED_EXTRACT`.
+   Khi cần, scan signature/VBR/video trên ảnh với
    phạm vi và budget; [zero-hit](references/acquisition-and-formats.md#zero-hit)
    không đồng nghĩa không cứu được. Định dạng lạ/mã hóa phải có nhánh riêng.
    `METADATA_WITHOUT_VBR` tìm ứng viên FAT32, exFAT và NTFS khi mất vùng boot.
@@ -63,7 +64,8 @@ báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên
    plan có căn cứ. Giữ các candidate mâu thuẫn; structure/decode/hash/human review
    là các bằng chứng khác nhau. Không tự suy thứ tự mảnh bằng entropy.
 8. **Xuất/kiểm chứng:** `extract_recovered_data` tạo job; poll đến terminal state,
-   kiểm manifest, size, format/decoder và nội dung. Giữ output một phần, WAL/map/
+   truyền `acquisition_map` nếu có và đối chiếu `unresolved_ranges` trong từng manifest.
+   Kiểm size, format/decoder và nội dung. Giữ output một phần, WAL/map/
    commit artifacts. Không quét lại nguồn chỉ vì trang hit đầu trống.
 9. **USB dùng lại:** chỉ sau khi bảo toàn dữ liệu, đi nhánh
    [persistence/capacity lab](references/persistence-lab.md). Pha B dùng CLI
@@ -94,7 +96,7 @@ báo cáo không xác nhận hash, reader, 15 GB đã đọc hay số test trên
 
 - [disk-forensics](../disk-forensics/SKILL.md): bảo toàn nguồn, device/reader và boot.
 - [filesystem-repair](../filesystem-repair/SKILL.md): proposal overlay NTFS/FAT,
-  phân biệt exFAT/Ext4/RAID/encryption chưa hỗ trợ.
+  xuất exFAT và EXT4 có giới hạn, kiểm USN, luồng NTFS và mục exFAT đã xóa.
 - [file-carving-and-defrag](../file-carving-and-defrag/SKILL.md): candidate/fragment/
   video, SQLite/ZIP ngoài phạm vi native.
 - [mcp-disk-automation](../mcp-disk-automation/SKILL.md): async state, hit pagination,

@@ -123,7 +123,8 @@ pub fn exfat_entry(data: &[u8]) -> Option<ExfatEntry> {
     let stream = &set[32..64];
     let name_length = usize::from(stream[3]);
     let name_entries = name_length.div_ceil(15);
-    if name_entries == 0 || secondaries < 1 + name_entries || stream[1] & !3 != 0 {
+    // exFAT 7.6.2 requires AllocationPossible even for an empty stream.
+    if name_entries == 0 || secondaries < 1 + name_entries || !matches!(stream[1], 1 | 3) {
         return None;
     }
     let checksum = set
@@ -139,7 +140,7 @@ pub fn exfat_entry(data: &[u8]) -> Option<ExfatEntry> {
     let mut units = Vec::with_capacity(name_entries * 15);
     let name_end = 64 + name_entries * 32;
     for entry in set[64..name_end].as_chunks::<32>().0 {
-        if entry[0] != 0xc1 {
+        if entry[0] != 0xc1 || entry[1] & 3 != 0 {
             return None;
         }
         units.extend(
@@ -164,19 +165,30 @@ pub fn exfat_entry(data: &[u8]) -> Option<ExfatEntry> {
     let data_length = u64_at(stream, 24);
     let valid_data_length = u64_at(stream, 8);
     let directory = set[4] & 0x10 != 0;
+    let no_fat_chain = stream[1] & 2 != 0;
+    // A directory may be empty. Its entire allocation must be valid data
+    // (exFAT 7.6.5–7.6.7). Without a VBR only the minimum cluster is known.
     if valid_data_length > data_length
-        || (data_length == 0 && (first_cluster != 0 || directory))
-        || (data_length != 0 && (!(2..=0xffff_fff6).contains(&first_cluster) || stream[1] & 1 == 0))
+        || (data_length == 0 && (first_cluster != 0 || no_fat_chain))
+        || (data_length != 0 && !(2..=0xffff_fff6).contains(&first_cluster))
+        || (directory
+            && (valid_data_length != data_length
+                || data_length > 256 * 1024 * 1024
+                || !data_length.is_multiple_of(512)))
     {
         return None;
     }
+    let name = filename(&units[..name_length])?;
+    if name.contains(['"', '*', '/', ':', '<', '>', '?', '\\', '|']) {
+        return None;
+    }
     Some(ExfatEntry {
-        name: filename(&units[..name_length])?,
+        name,
         first_cluster,
         data_length,
         valid_data_length,
         directory,
-        no_fat_chain: stream[1] & 2 != 0,
+        no_fat_chain,
         entry_set_bytes: set.len(),
     })
 }
